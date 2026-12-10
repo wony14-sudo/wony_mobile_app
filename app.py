@@ -1,3 +1,4 @@
+import argparse
 import json
 import os
 import time
@@ -15,59 +16,64 @@ from bs4 import BeautifulSoup
 warnings.filterwarnings("ignore")
 
 # ==============================================================================
-# 0. 페이지 기본 설정 (모바일 화면 최적화)
+# 0. Streamlit 모바일 웹앱 기본 설정
 # ==============================================================================
-st.set_page_config(
-    page_title="S2 주도주 매매 알림봇",
-    page_icon="📈",
-    layout="centered",
-)
+if "STREAMLIT_SERVER_PORT" in os.environ or os.getenv("RUN_CLI") != "1":
+    try:
+        st.set_page_config(
+            page_title="PSAR 주도주 실시간 매매 알림봇",
+            page_icon="📈",
+            layout="centered",
+        )
+    except Exception:
+        pass
 
 # ==============================================================================
-# 1. 검색기 및 매매 전략 파라미터 (S2: VCP · 52주 신고가 모멘텀 돌파)
+# 1. 고수익 복합 검색기 및 계좌별 매매 파라미터 (백테스트 검증 조건 동일)
 # ==============================================================================
-WARMUP_DAYS = 450
-MAX_WORKERS = 16
-TOP_N_PER_ACCOUNT = 5
+WARMUP_DAYS = 450                      # 52주 신고가 및 지표 안정화 기간
+MAX_WORKERS = 16                       # 병렬 데이터 수집 스레드 수
+TOP_N_PER_ACCOUNT = 5                  # 계좌별 최대 매수 추천 종목 수 (12주 모멘텀 순)
 
-# 계좌별 유니버스 시가총액 기준
-MIN_MARCAP_STOCK = 300_000_000_000     # 일반계좌(KOSPI/KOSDAQ): 3,000억 원 이상
-MIN_MARCAP_ETF = 100_000_000_000       # 연금계좌(국내 ETF): 순자산 1,000억 원 이상
-EXCLUDE_LEVERAGED_INVERSE_ETF = True   # 연금계좌 매수 불가(레버리지·인버스) 제외
+# 계좌별 유니버스 시가총액/순자산 기준
+MIN_MARCAP_STOCK = 300_000_000_000     # 일반계좌(KOSPI/KOSDAQ): 시가총액 3,000억 원 이상
+MIN_MARCAP_ETF = 100_000_000_000       # 연금계좌(국내 ETF): 순자산총액 1,000억 원 이상
+EXCLUDE_LEVERAGED_INVERSE_ETF = True   # 연금계좌 매수 불가(레버리지·인버스·곱버스) 자동 제외
 
-# 시장 추세 필터 (주봉 10주 이평선)
+# [업그레이드 1] 시장별 주봉 10주선 마켓 타이밍 필터
+USE_MARKET_FILTER = True
 INDEX_MA_WEEKS = 10
 
-# Wilder PSAR 파라미터 (추세 유지 및 이탈 청산 기준)
+# [업그레이드 2] 고탄력 Wilder Parabolic SAR 파라미터
 PSAR_AF_START = 0.025
 PSAR_AF_STEP = 0.025
 PSAR_AF_MAX = 0.25
 
-# S2(VCP · 52주 신고가 돌파) 핵심 조건
-BB_PERIOD = 20
-BB_STD = 2.0
-VCP_SQUEEZE_MULT = 1.35                # 직전 12주 최저 밴드폭 대비 1.35배 이내 수축
-HIGH_52W_RATIO = 0.95                  # 52주 신고가 대비 95% 이상
+# [업그레이드 3] 주도주 복합 검색식 필터 (52주 신고가 + 20주선 + 수급 + RSI)
+STOCK_MA_WEEKS = 20                    # 20주 이평선 정배열 및 우상향
+HIGH_52W_MIN_RATIO = 0.85              # 52주 신고가의 85% 이상 구간만 진입
 
-MIN_WEEKLY_VAL_STOCK = 30_000_000_000  # 일반계좌(주식): 주간 거래대금 300억 원 이상
-MIN_WEEKLY_VAL_ETF = 5_000_000_000     # 연금계좌(ETF): 주간 거래대금 50억 원 이상
-MIN_WEEKLY_VAL_CRYPTO = 30_000_000_000 # 업비트계좌(코인): 주간 거래대금 300억 원 이상
+MIN_WEEKLY_VAL_STOCK = 20_000_000_000  # 일반계좌(주식): 주간 거래대금 200억 원 이상
+MIN_WEEKLY_VAL_ETF = 5_000_000_000     # 연금계좌(국내 ETF): 주간 거래대금 50억 원 이상
+MIN_WEEKLY_VAL_CRYPTO = 20_000_000_000 # 업비트계좌(가상화폐): 주간 거래대금 200억 원 이상
 
-VOL_SURGE_RATIO = 1.8                  # 직전 10주 평균 거래량 대비 1.8배 이상
-MIN_CANDLE_STRENGTH = 0.65             # 양봉 캔들 강도 0.65 이상
+VOL_SURGE_RATIO = 1.30                 # 직전 10주 평균 거래량 대비 1.3배 이상 돌파
+MIN_CANDLE_STRENGTH = 0.60             # 주봉 양봉 종가 위치 강도 60% 이상
 RSI_PERIOD = 14
-RSI_LOWER = 58.0
-RSI_UPPER = 82.0
-MOMENTUM_WEEKS = 12
+RSI_MIN = 55.0                         # 강한 추세 구간 하한
+RSI_MAX = 78.0                         # 단기 극단 과열 제외 상한
+MOMENTUM_WEEKS = 12                    # 12주 상대강도 수익률 우선순위 정렬
 
-# 청산 및 주문 가이드 파라미터
-STOP_LOSS_PCT = -0.08                  # 손절 (-8.0%)
-TRAILING_TRIGGER_PCT = 0.25            # 트레일링 익절 활성화 (+25.0%)
-TRAILING_LOW_WEEKS = 2                 # 직전 2주 최저가 이탈 시 익절
-SLIPPAGE_RATE = 0.001                  # 예상 체결 슬리피지 (0.1%)
-MAX_CHASE_GAP_PCT = 0.025              # 시가 갭상승 허용 상한 (+2.5%)
+# [업그레이드 4] 비대칭 손익비 청산 규칙 (트레일링 익절 + 칼손절 + PSAR 이탈)
+TRAILING_TRIGGER_PCT = 0.25            # 진입 평단가 대비 +25% 도달 시 트레일링 가동
+TRAILING_LOW_WEEKS = 2                 # 트레일링 가동 후 직전 2주 최저가 이탈 시 익절
+HARD_STOP_LOSS_PCT = -0.08             # 진입 평단가 대비 -8% 이탈 시 즉시 손절
 
-# 업비트 KRW 마켓 주요 모니터링 대상
+# 체결 예상 단가 및 허용 오차 보정
+SLIPPAGE_RATE = 0.001                  # 편도 슬리피지 (0.1%)
+MAX_CHASE_GAP_PCT = 0.025              # 시가 갭상승 허용 상한 (+2.5% 이내 지정가 권장)
+
+# 업비트 KRW 마켓 모니터링 대상 (시총 상위 주요 가상화폐)
 UPBIT_CRYPTO_LIST = [
     "KRW-BTC", "KRW-ETH", "KRW-XRP", "KRW-SOL", "KRW-DOGE",
     "KRW-ADA", "KRW-TRX", "KRW-AVAX", "KRW-LINK", "KRW-SUI",
@@ -81,6 +87,7 @@ HOLDINGS_FILE = "holdings.json"
 # 2. 기술적 지표 계산 함수 (Wilder PSAR & RSI)
 # ==============================================================================
 def calculate_psar(df: pd.DataFrame, af_start=0.025, af_step=0.025, af_max=0.25) -> pd.Series:
+    """Wilder Parabolic SAR (PSAR) 계산"""
     high = df["High"].values
     low = df["Low"].values
     close = df["Close"].values
@@ -128,6 +135,7 @@ def calculate_psar(df: pd.DataFrame, af_start=0.025, af_step=0.025, af_max=0.25)
 
 
 def calculate_rsi(close: pd.Series, period: int = 14) -> pd.Series:
+    """Wilder 방식(ewm(alpha=1/14)) RSI 계산"""
     delta = close.diff()
     gain = delta.clip(lower=0)
     loss = -delta.clip(upper=0)
@@ -137,10 +145,20 @@ def calculate_rsi(close: pd.Series, period: int = 14) -> pd.Series:
     return 100 - (100 / (1 + rs))
 
 
+def format_price(px: float, market: str) -> str:
+    """자산군별 원화 단가 표기"""
+    if pd.isna(px):
+        return "-"
+    if market == "CRYPTO" and px < 1000:
+        return f"{px:,.2f}원"
+    return f"{px:,.0f}원"
+
+
 # ==============================================================================
 # 3. 계좌별 유니버스 조회 (일반계좌: 주식 / 연금계좌: 국내 ETF / 업비트: 코인)
 # ==============================================================================
 def fetch_naver_marcap(min_marcap_won: int) -> pd.DataFrame:
+    """KRX 조회 실패 시 네이버 금융 시가총액 크롤링 Fallback"""
     headers = {"User-Agent": "Mozilla/5.0"}
     min_marcap_eok = min_marcap_won / 1e8
     rows = []
@@ -191,6 +209,7 @@ def fetch_naver_marcap(min_marcap_won: int) -> pd.DataFrame:
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_general_account_stocks(min_marcap: int) -> pd.DataFrame:
+    """[일반계좌 매매 대상] KOSPI 및 KOSDAQ 시총 3,000억 원 이상 종목"""
     try:
         krx = fdr.StockListing("KRX")
         code_col = "Code" if "Code" in krx.columns else "Symbol"
@@ -216,6 +235,7 @@ def load_general_account_stocks(min_marcap: int) -> pd.DataFrame:
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_pension_account_etfs(min_marcap: int) -> pd.DataFrame:
+    """[연금계좌 매매 대상] 국내 상장 ETF (레버리지·인버스 자동 제외)"""
     records = []
     try:
         url = "https://finance.naver.com/api/sise/etfItemList.nhn"
@@ -238,6 +258,26 @@ def load_pension_account_etfs(min_marcap: int) -> pd.DataFrame:
     except Exception:
         pass
 
+    if not records:
+        try:
+            df_etf = fdr.StockListing("ETF/KR")
+            if df_etf is not None and not df_etf.empty:
+                code_col = "Symbol" if "Symbol" in df_etf.columns else "Code"
+                for row in df_etf.itertuples(index=False):
+                    code = str(getattr(row, code_col)).strip().zfill(6)
+                    name = str(getattr(row, "Name")).strip()
+                    marcap = float(getattr(row, "Marcap", min_marcap) or min_marcap)
+                    if code.isdigit() and marcap >= min_marcap:
+                        records.append({
+                            "Code": code,
+                            "Name": name,
+                            "Market": "ETF",
+                            "Account": "연금계좌",
+                            "Marcap": marcap,
+                        })
+        except Exception:
+            pass
+
     df = pd.DataFrame(records)
     if df.empty:
         return df
@@ -250,6 +290,7 @@ def load_pension_account_etfs(min_marcap: int) -> pd.DataFrame:
 
 
 def load_upbit_account_cryptos() -> pd.DataFrame:
+    """[업비트계좌 매매 대상] 업비트 KRW 마켓 주요 가상화폐"""
     rows = []
     for market_code in UPBIT_CRYPTO_LIST:
         sym = market_code.replace("KRW-", "")
@@ -264,9 +305,10 @@ def load_upbit_account_cryptos() -> pd.DataFrame:
 
 
 # ==============================================================================
-# 4. 데이터 수집 및 시장 추세 필터
+# 4. 실시간 시세 수집 및 계좌별 시장 추세(주봉 10주선) 필터
 # ==============================================================================
 def fetch_upbit_daily(market_code: str, start_date: str, end_date: str) -> pd.DataFrame:
+    """업비트 실시간 일봉(오늘 현재가 포함) 수집"""
     start_dt = pd.to_datetime(start_date)
     cursor_dt = pd.to_datetime(end_date) + timedelta(days=1)
 
@@ -307,6 +349,10 @@ def fetch_upbit_daily(market_code: str, start_date: str, end_date: str) -> pd.Da
 
 
 def fetch_market_bull_status(end_date: str, ma_weeks: int = 10) -> dict:
+    """시장별 주봉 10주선 마켓 타이밍 필터 점검"""
+    if not USE_MARKET_FILTER:
+        return {"KOSPI": True, "KOSDAQ": True, "ETF": True, "CRYPTO": True}
+
     fetch_start = (pd.Timestamp(end_date) - timedelta(days=200)).strftime("%Y-%m-%d")
     status = {"KOSPI": False, "KOSDAQ": False, "ETF": False, "CRYPTO": False}
 
@@ -334,55 +380,33 @@ def fetch_market_bull_status(end_date: str, ma_weeks: int = 10) -> dict:
 
 
 # ==============================================================================
-# 5. 주봉 S2(VCP · 52주 신고가 돌파) 검색식 계산 및 선정 사유 생성
+# 5. 주봉 복합 검색식 판정 및 선정 사유 · 진입 평단가 · 손절가 산출
 # ==============================================================================
-def evaluate_s2_screener(df_w: pd.DataFrame, market: str) -> dict | None:
-    if len(df_w) < 35:
+def evaluate_composite_screener(df_w: pd.DataFrame, market: str) -> dict | None:
+    """첨부된 백테스트 검색식 조건(PSAR+20주선+52주고가+수급+RSI) 실시간 판정"""
+    if len(df_w) < 55:
         return None
 
     weekly = df_w.copy()
-    weekly["MA5_W"] = weekly["Close"].rolling(5).mean()
-    weekly["MA10_W"] = weekly["Close"].rolling(10).mean()
-    weekly["MA20_W"] = weekly["Close"].rolling(20).mean()
-    weekly["High_52W"] = weekly["High"].rolling(52, min_periods=26).max()
+
+    # 1) Parabolic SAR (0.025 / 0.25)
     weekly["PSAR"] = calculate_psar(weekly, PSAR_AF_START, PSAR_AF_STEP, PSAR_AF_MAX)
+    psar_cross_up = (weekly["Close"].shift(1) <= weekly["PSAR"].shift(1)) & (weekly["Close"] > weekly["PSAR"])
+    psar_cross_down = (weekly["Close"].shift(1) >= weekly["PSAR"].shift(1)) & (weekly["Close"] < weekly["PSAR"])
 
-    bb_std = weekly["Close"].rolling(BB_PERIOD).std()
-    weekly["BB_Upper"] = weekly["MA20_W"] + BB_STD * bb_std
-    weekly["BB_Lower"] = weekly["MA20_W"] - BB_STD * bb_std
-    weekly["BB_Width"] = (weekly["BB_Upper"] - weekly["BB_Lower"]) / weekly["MA20_W"].replace(0, np.nan)
-    weekly["Prev_12W_Min_Width"] = weekly["BB_Width"].shift(1).rolling(12).min()
-    weekly["Prev_4W_High"] = weekly["High"].shift(1).rolling(4).max()
+    # 2) 20주 이평선 정배열 및 우상향
+    weekly["MA20_W"] = weekly["Close"].rolling(window=STOCK_MA_WEEKS).mean()
+    cond_ma20 = (weekly["Close"] > weekly["MA20_W"]) & (weekly["MA20_W"] > weekly["MA20_W"].shift(1))
 
+    # 3) 52주 신고가 대비 85% 이상 주도주 필터
+    weekly["High_52W"] = weekly["High"].rolling(window=52, min_periods=26).max()
+    cond_52w = weekly["Close"] >= (weekly["High_52W"] * HIGH_52W_MIN_RATIO)
+
+    # 4) 거래대금 + 거래량 급증 + 강한 양봉 마감
     weekly["Trading_Val"] = weekly["Close"] * weekly["Volume"]
-    weekly["Avg_Vol_10W"] = weekly["Volume"].rolling(10).mean().shift(1)
+    weekly["Avg_Vol_10W"] = weekly["Volume"].rolling(window=10).mean().shift(1)
     candle_range = (weekly["High"] - weekly["Low"]).replace(0, np.nan)
     weekly["Candle_Strength"] = ((weekly["Close"] - weekly["Low"]) / candle_range).fillna(0.5)
-    weekly["RSI_14"] = calculate_rsi(weekly["Close"], RSI_PERIOD)
-    weekly["Mom_12W"] = weekly["Close"].pct_change(MOMENTUM_WEEKS)
-    weekly["Prev_2W_Low"] = weekly["Low"].rolling(TRAILING_LOW_WEEKS).min().shift(1)
-
-    row = weekly.iloc[-1]
-    prev_row = weekly.iloc[-2]
-
-    close_px = float(row["Close"])
-    open_px = float(row["Open"])
-    psar_px = float(row["PSAR"])
-    bb_up_px = float(row["BB_Upper"])
-    high_52w_px = float(row["High_52W"])
-    prev_4w_hi = float(row["Prev_4W_High"])
-    prev_2w_low = float(row["Prev_2W_Low"]) if pd.notna(row["Prev_2W_Low"]) else np.nan
-
-    prev_bb_w = float(prev_row["BB_Width"]) if pd.notna(prev_row["BB_Width"]) else np.nan
-    min_12w_w = float(row["Prev_12W_Min_Width"]) if pd.notna(row["Prev_12W_Min_Width"]) else np.nan
-    squeeze_ratio = (prev_bb_w / min_12w_w) if (min_12w_w > 0 and not np.isnan(prev_bb_w)) else np.nan
-
-    t_val_eok = float(row["Trading_Val"]) / 1e8
-    vol_mult = float(row["Volume"] / row["Avg_Vol_10W"]) if pd.notna(row["Avg_Vol_10W"]) and row["Avg_Vol_10W"] > 0 else 0.0
-    c_str = float(row["Candle_Strength"])
-    rsi_val = float(row["RSI_14"]) if pd.notna(row["RSI_14"]) else np.nan
-    mom_12w_pct = float(row["Mom_12W"]) * 100.0 if pd.notna(row["Mom_12W"]) else 0.0
-    pct_52w = (close_px / high_52w_px * 100.0) if high_52w_px > 0 else 0.0
 
     if market == "ETF":
         min_val_req = MIN_WEEKLY_VAL_ETF
@@ -391,46 +415,72 @@ def evaluate_s2_screener(df_w: pd.DataFrame, market: str) -> dict | None:
     else:
         min_val_req = MIN_WEEKLY_VAL_STOCK
 
-    cond_vcp = (
-        (not np.isnan(squeeze_ratio))
-        and (squeeze_ratio <= VCP_SQUEEZE_MULT)
-        and (close_px > bb_up_px)
-        and (close_px > prev_4w_hi)
-    )
-    cond_trend = (
-        pd.notna(row["MA20_W"])
-        and pd.notna(prev_row["MA20_W"])
-        and (float(row["MA5_W"]) > float(row["MA10_W"]) > float(row["MA20_W"]))
-        and (float(row["MA20_W"]) > float(prev_row["MA20_W"]))
-        and (close_px > psar_px)
-    )
-    cond_52w = pct_52w >= (HIGH_52W_RATIO * 100.0)
     cond_supply = (
-        (float(row["Trading_Val"]) >= min_val_req)
-        and (vol_mult >= VOL_SURGE_RATIO)
-        and (close_px > open_px)
-        and (c_str >= MIN_CANDLE_STRENGTH)
+        (weekly["Trading_Val"] >= min_val_req)
+        & (weekly["Volume"] >= weekly["Avg_Vol_10W"] * VOL_SURGE_RATIO)
+        & (weekly["Close"] > weekly["Open"])
+        & (weekly["Candle_Strength"] >= MIN_CANDLE_STRENGTH)
     )
-    cond_rsi = (not np.isnan(rsi_val)) and (RSI_LOWER <= rsi_val <= RSI_UPPER)
 
-    is_buy = bool(cond_vcp and cond_trend and cond_52w and cond_supply and cond_rsi)
+    # 5) 주봉 RSI(14) 추세 적정 구간 (55 ~ 78)
+    weekly["RSI_14"] = calculate_rsi(weekly["Close"], RSI_PERIOD)
+    cond_rsi = (weekly["RSI_14"] >= RSI_MIN) & (weekly["RSI_14"] <= RSI_MAX)
 
+    # 6) 12주 모멘텀 순위 점수 및 트레일링용 직전 2주 최저가
+    weekly["Mom_12W"] = weekly["Close"].pct_change(MOMENTUM_WEEKS)
+    weekly["Prev_2W_Low"] = weekly["Low"].rolling(window=TRAILING_LOW_WEEKS).min().shift(1)
+
+    weekly["Buy_Signal"] = (
+        psar_cross_up
+        & cond_ma20
+        & cond_52w
+        & cond_supply
+        & cond_rsi
+        & weekly["Mom_12W"].notna()
+    )
+    weekly["Sell_Signal"] = psar_cross_down
+
+    row = weekly.iloc[-1]
+    close_px = float(row["Close"])
+    psar_px = float(row["PSAR"])
+    ma20_px = float(row["MA20_W"])
+    high_52w_px = float(row["High_52W"])
+    t_val_eok = float(row["Trading_Val"]) / 1e8
+    vol_mult = float(row["Volume"] / row["Avg_Vol_10W"]) if pd.notna(row["Avg_Vol_10W"]) and row["Avg_Vol_10W"] > 0 else 0.0
+    c_str = float(row["Candle_Strength"])
+    rsi_val = float(row["RSI_14"]) if pd.notna(row["RSI_14"]) else np.nan
+    mom_12w_pct = float(row["Mom_12W"]) * 100.0 if pd.notna(row["Mom_12W"]) else 0.0
+    pct_52w = (close_px / high_52w_px * 100.0) if high_52w_px > 0 else 0.0
+    prev_2w_low = float(row["Prev_2W_Low"]) if pd.notna(row["Prev_2W_Low"]) else np.nan
+
+    is_buy = bool(row["Buy_Signal"])
+    is_psar_sell = bool(row["Sell_Signal"])
+
+    # 권장 진입 평단가 및 손절가(-8%) 계산
     rec_entry_price = close_px * (1.0 + SLIPPAGE_RATE)
     max_limit_price = close_px * (1.0 + MAX_CHASE_GAP_PCT)
-    stop_loss_price = rec_entry_price * (1.0 + STOP_LOSS_PCT)
+    stop_loss_price = rec_entry_price * (1.0 + HARD_STOP_LOSS_PCT)
 
     buy_reason = ""
     if is_buy:
         buy_reason = (
-            f"[S2: VCP신고가 돌파] 12주 변동성 수축({squeeze_ratio:.2f}배) 후 볼린저상단·4주고가 돌파 | "
-            f"52주고가 대비 {pct_52w:.1f}% | 거래량 {vol_mult:.1f}배(거래대금 {t_val_eok:,.0f}억) | "
-            f"양봉강도 {c_str:.2f} | Wilder RSI {rsi_val:.1f}"
+            f"Wilder PSAR({format_price(psar_px, market)}) 상향 돌파 + 20주선({format_price(ma20_px, market)}) 우상향 | "
+            f"52주고가 대비 {pct_52w:.1f}% | 거래량 {vol_mult:.2f}배(주간 거래대금 {t_val_eok:,.0f}억) | "
+            f"양봉강도 {c_str:.2f} | 주봉 RSI(14) {rsi_val:.1f}"
+        )
+
+    market_sell_reason = ""
+    if is_psar_sell:
+        market_sell_reason = (
+            f"주봉 종가({format_price(close_px, market)})가 Wilder PSAR({format_price(psar_px, market)}) 하향 이탈 "
+            f"(20주선 {format_price(ma20_px, market)}, RSI {rsi_val:.1f})"
         )
 
     return {
         "as_of_date": weekly.index[-1].strftime("%Y-%m-%d"),
         "close": close_px,
         "psar": psar_px,
+        "ma20": ma20_px,
         "prev_2w_low": prev_2w_low,
         "rsi14": rsi_val,
         "trading_val_eok": round(t_val_eok, 1),
@@ -438,11 +488,12 @@ def evaluate_s2_screener(df_w: pd.DataFrame, market: str) -> dict | None:
         "pct_52w": round(pct_52w, 1),
         "mom_12w_pct": round(mom_12w_pct, 2),
         "is_buy": is_buy,
+        "is_psar_sell": is_psar_sell,
         "buy_reason": buy_reason,
+        "market_sell_reason": market_sell_reason,
         "rec_entry_price": rec_entry_price,
         "max_limit_price": max_limit_price,
         "stop_loss_price": stop_loss_price,
-        "is_psar_broken": bool(close_px < psar_px),
     }
 
 
@@ -454,7 +505,7 @@ def _worker_scan_ticker(task: tuple):
         else:
             daily = fdr.DataReader(code, fetch_start, end_date)
 
-        if daily is None or len(daily) < 90:
+        if daily is None or len(daily) < 100:
             return None
 
         weekly = daily.resample("W-FRI").agg({
@@ -465,7 +516,7 @@ def _worker_scan_ticker(task: tuple):
             "Volume": "sum",
         }).dropna()
 
-        res = evaluate_s2_screener(weekly, market)
+        res = evaluate_composite_screener(weekly, market)
         if res is None:
             return None
 
@@ -479,35 +530,28 @@ def _worker_scan_ticker(task: tuple):
 
 
 # ==============================================================================
-# 6. 보유 종목 & 진입 평단가 관리 (Streamlit Session + JSON 파일 동기화)
+# 6. 보유 종목 관리 & 매도 신호 판정 (진입 평단가 · 손절가 · 청산 사유)
 # ==============================================================================
-def init_holdings_state():
-    if "holdings" not in st.session_state:
-        if os.path.exists(HOLDINGS_FILE):
-            try:
-                with open(HOLDINGS_FILE, "r", encoding="utf-8") as f:
-                    st.session_state["holdings"] = json.load(f)
-            except Exception:
-                st.session_state["holdings"] = []
-        else:
-            st.session_state["holdings"] = []
+def load_holdings_from_disk() -> list:
+    if os.path.exists(HOLDINGS_FILE):
+        try:
+            with open(HOLDINGS_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return []
+    return []
 
 
-def persist_holdings():
+def save_holdings_to_disk(holdings: list):
     try:
         with open(HOLDINGS_FILE, "w", encoding="utf-8") as f:
-            json.dump(st.session_state["holdings"], f, ensure_ascii=False, indent=2)
+            json.dump(holdings, f, ensure_ascii=False, indent=2)
     except Exception:
         pass
 
 
-def format_price(px: float, market: str) -> str:
-    if market == "CRYPTO" and px < 1000:
-        return f"{px:,.2f}원"
-    return f"{px:,.0f}원"
-
-
 def evaluate_holdings_sell_signals(holdings: list, scanned_map: dict, fetch_start: str, end_date: str):
+    """등록된 보유 종목의 진입 평단가와 손절가 기준 매도(청산) 신호 판정"""
     sell_alerts = []
     keep_list = []
 
@@ -534,21 +578,21 @@ def evaluate_holdings_sell_signals(holdings: list, scanned_map: dict, fetch_star
         ret_pct = (close_px / entry_price - 1.0) * 100.0
         peak_ret_pct = (peak_price / entry_price - 1.0) * 100.0
         rec_exit_price = close_px * (1.0 - SLIPPAGE_RATE)
-        stop_px = entry_price * (1.0 + STOP_LOSS_PCT)
+        stop_px = entry_price * (1.0 + HARD_STOP_LOSS_PCT)
 
-        hard_stop = (close_px / entry_price - 1.0) <= STOP_LOSS_PCT
+        hard_stop = (close_px / entry_price - 1.0) <= HARD_STOP_LOSS_PCT
         trailing_exit = (
             ((peak_price / entry_price - 1.0) >= TRAILING_TRIGGER_PCT)
             and (not np.isnan(prev_2w_low))
             and (close_px < prev_2w_low)
         )
-        psar_exit = bool(info["is_psar_broken"])
+        psar_exit = bool(info["is_psar_sell"]) or (close_px < psar_px)
 
         sell_reason = ""
         if hard_stop:
             sell_reason = (
-                f"[손절(-8%) 도달] 진입 평단가({format_price(entry_price, market)}) 대비 "
-                f"{ret_pct:+.2f}% 하락 (손절선 {format_price(stop_px, market)} 이탈)"
+                f"[칼손절(-8%) 도달] 진입 평단가({format_price(entry_price, market)}) 대비 "
+                f"{ret_pct:+.2f}% 하락하여 손절가({format_price(stop_px, market)}) 하향 이탈"
             )
         elif trailing_exit:
             sell_reason = (
@@ -557,8 +601,8 @@ def evaluate_holdings_sell_signals(holdings: list, scanned_map: dict, fetch_star
             )
         elif psar_exit:
             sell_reason = (
-                f"[PSAR 추세 이탈] 현재 주봉 종가({format_price(close_px, market)})가 "
-                f"PSAR 방어선({format_price(psar_px, market)}) 하향 이탈 (진입 평단가 대비 {ret_pct:+.2f}%)"
+                f"[PSAR 하향 이탈] 현재 주봉 종가({format_price(close_px, market)})가 "
+                f"Wilder PSAR({format_price(psar_px, market)}) 하향 이탈 (진입 평단가 대비 {ret_pct:+.2f}%)"
             )
 
         rec = {
@@ -567,10 +611,10 @@ def evaluate_holdings_sell_signals(holdings: list, scanned_map: dict, fetch_star
             "code": code,
             "name": h["name"],
             "entry_price": entry_price,
+            "stop_loss_price": stop_px,
             "current_price": close_px,
             "rec_exit_price": rec_exit_price,
             "return_pct": round(ret_pct, 2),
-            "stop_loss_price": stop_px,
             "psar": psar_px,
             "quantity": h.get("quantity", 0),
             "sell_reason": sell_reason,
@@ -581,179 +625,290 @@ def evaluate_holdings_sell_signals(holdings: list, scanned_map: dict, fetch_star
         else:
             keep_list.append(rec)
 
-    persist_holdings()
+    save_holdings_to_disk(holdings)
     return sell_alerts, keep_list
 
 
 # ==============================================================================
-# 7. Streamlit 모바일 UI 렌더링
+# 7. 공통 실시간 스캔 엔진 (웹 UI & CLI 겸용)
 # ==============================================================================
-def main():
-    init_holdings_state()
+def execute_full_scan(holdings: list, use_bull_filter: bool = True, progress_callback=None) -> dict:
+    t0 = time.perf_counter()
+    now_dt = datetime.now()
+    today_str = now_dt.strftime("%Y-%m-%d")
+    query_end_str = (now_dt + timedelta(days=1)).strftime("%Y-%m-%d")
+    fetch_start_str = (now_dt - timedelta(days=WARMUP_DAYS)).strftime("%Y-%m-%d")
 
-    st.title("📈 S2 주도주 매매 알림봇")
-    st.caption("VCP 변동성 수축 · 52주 신고가 돌파 | 계좌별(일반 · 연금 · 업비트) 실전 스캐너")
+    bull_status = fetch_market_bull_status(query_end_str, INDEX_MA_WEEKS)
+    if not use_bull_filter:
+        bull_status = {"KOSPI": True, "KOSDAQ": True, "ETF": True, "CRYPTO": True}
 
-    tab_scan, tab_holdings = st.tabs(["🔍 매수·매도 알림 스캔", "💼 보유종목 & 평단가 관리"])
+    df_stocks = load_general_account_stocks(MIN_MARCAP_STOCK)
+    df_etfs = load_pension_account_etfs(MIN_MARCAP_ETF)
+    df_cryptos = load_upbit_account_cryptos()
+
+    universe_df = pd.concat([df_stocks, df_etfs, df_cryptos], ignore_index=True)
+    tasks = [
+        (row.Code, row.Name, row.Market, row.Account, fetch_start_str, query_end_str)
+        for row in universe_df.itertuples(index=False)
+    ]
+
+    scanned_map = {}
+    total_tasks = max(1, len(tasks))
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        futures = [executor.submit(_worker_scan_ticker, t) for t in tasks]
+        for idx_done, fut in enumerate(as_completed(futures), start=1):
+            res = fut.result()
+            if res is not None:
+                scanned_map[res["code"]] = res
+            if progress_callback and (idx_done % 25 == 0 or idx_done == total_tasks):
+                progress_callback(min(1.0, idx_done / total_tasks))
+
+    # 1) 계좌별 신규 매수 추천 (12주 모멘텀 순)
+    buy_recs = {"일반계좌": [], "연금계좌": [], "업비트계좌": []}
+    for res in scanned_map.values():
+        if not res["is_buy"]:
+            continue
+        if not bull_status.get(res["market"], False):
+            continue
+        buy_recs[res["account"]].append(res)
+
+    for acc in buy_recs:
+        buy_recs[acc].sort(key=lambda x: x["mom_12w_pct"], reverse=True)
+        buy_recs[acc] = buy_recs[acc][:TOP_N_PER_ACCOUNT]
+
+    # 2) 등록된 보유 종목 매도(청산) 추천
+    sell_alerts, keep_list = evaluate_holdings_sell_signals(
+        holdings, scanned_map, fetch_start_str, query_end_str
+    )
+
+    # 3) 시장 전체 스캔 기준 PSAR 하향 이탈(Sell_Signal) 전환 종목 (거래대금 상위순 참고용)
+    market_sell_signals = {"일반계좌": [], "연금계좌": [], "업비트계좌": []}
+    for res in scanned_map.values():
+        if res["is_psar_sell"]:
+            market_sell_signals[res["account"]].append(res)
+    for acc in market_sell_signals:
+        market_sell_signals[acc].sort(key=lambda x: x["trading_val_eok"], reverse=True)
+        market_sell_signals[acc] = market_sell_signals[acc][:3]
+
+    return {
+        "timestamp": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+        "today_str": today_str,
+        "elapsed": round(time.perf_counter() - t0, 1),
+        "bull_status": bull_status,
+        "buy_recs": buy_recs,
+        "sell_alerts": sell_alerts,
+        "keep_list": keep_list,
+        "market_sell_signals": market_sell_signals,
+    }
+
+
+def send_messenger_notification(result: dict):
+    """텔레그램 또는 디스코드 웹훅 설정 시 알림 발송 (st.secrets / 환경변수 지원)"""
+    tg_token = os.getenv("TELEGRAM_BOT_TOKEN", "")
+    tg_chat_id = os.getenv("TELEGRAM_CHAT_ID", "")
+    dc_webhook = os.getenv("DISCORD_WEBHOOK_URL", "")
+    try:
+        if not tg_token and "TELEGRAM_BOT_TOKEN" in st.secrets:
+            tg_token = st.secrets["TELEGRAM_BOT_TOKEN"]
+        if not tg_chat_id and "TELEGRAM_CHAT_ID" in st.secrets:
+            tg_chat_id = st.secrets["TELEGRAM_CHAT_ID"]
+        if not dc_webhook and "DISCORD_WEBHOOK_URL" in st.secrets:
+            dc_webhook = st.secrets["DISCORD_WEBHOOK_URL"]
+    except Exception:
+        pass
+
+    if not ((tg_token and tg_chat_id) or dc_webhook):
+        return False
+
+    lines = [f"📢 [PSAR 복합 검색기] 계좌별 실시간 매매 알림 ({result['timestamp']})"]
+    for acc in ["일반계좌", "연금계좌", "업비트계좌"]:
+        recs = result["buy_recs"][acc]
+        lines.append(f"\n🟢 [{acc} 매매 추천] 신규 매수 ({len(recs)}종목)")
+        if not recs:
+            lines.append(" - 조건 충족 종목 없음")
+        for r in recs:
+            lines.append(
+                f" · {r['name']}({r['code']}) | 권장 진입 평단가: {format_price(r['rec_entry_price'], r['market'])} | "
+                f"손절가: {format_price(r['stop_loss_price'], r['market'])}"
+            )
+            lines.append(f"   선정 사유: {r['buy_reason']}")
+
+    lines.append(f"\n🔴 [보유 종목 매도 추천] ({len(result['sell_alerts'])}종목)")
+    if not result["sell_alerts"]:
+        lines.append(" - 보유 종목 중 매도 신호 없음")
+    for s in result["sell_alerts"]:
+        lines.append(
+            f" · [{s['account']} 매매 추천] {s['name']}({s['code']}) | "
+            f"진입 평단가: {format_price(s['entry_price'], s['market'])} | "
+            f"손절가: {format_price(s['stop_loss_price'], s['market'])} | "
+            f"현재가: {format_price(s['current_price'], s['market'])} ({s['return_pct']:+.2f}%)"
+        )
+        lines.append(f"   선정 사유: {s['sell_reason']}")
+
+    msg = "\n".join(lines)
+    if tg_token and tg_chat_id:
+        url = f"https://api.telegram.org/bot{tg_token}/sendMessage"
+        for chunk in [msg[i:i + 3800] for i in range(0, len(msg), 3800)]:
+            try:
+                requests.post(url, json={"chat_id": tg_chat_id, "text": chunk}, timeout=8)
+            except Exception:
+                pass
+    if dc_webhook:
+        for chunk in [msg[i:i + 1900] for i in range(0, len(msg), 1900)]:
+            try:
+                requests.post(dc_webhook, json={"content": f"```\n{chunk}\n```"}, timeout=8)
+            except Exception:
+                pass
+    return True
+
+
+# ==============================================================================
+# 8. Streamlit 모바일 웹 UI 렌더링
+# ==============================================================================
+def run_streamlit_app():
+    if "holdings" not in st.session_state:
+        st.session_state["holdings"] = load_holdings_from_disk()
+
+    st.title("📈 PSAR 주도주 실시간 알림봇")
+    st.caption("일반계좌(KOSPI·KOSDAQ) · 연금계좌(국내ETF) · 업비트계좌(가상화폐) 자동 분류")
+
+    tab_scan, tab_holdings = st.tabs(["🔍 실시간 매수·매도 검색", "💼 보유종목 & 평단가 등록"])
 
     # --------------------------------------------------------------------------
-    # [탭 1] 계좌별 매수 · 매도 알림 스캔 실행
+    # [탭 1] 실시간 계좌별 매수 · 매도 검색 결과
     # --------------------------------------------------------------------------
     with tab_scan:
-        use_bull_filter = st.toggle("시장 추세 필터 적용 (주봉 10주선 상회 장세만 신규 매수)", value=True)
-        run_btn = st.button("🚀 지금 계좌별 매수·매도 검색 실행", type="primary", use_container_width=True)
+        col_opt1, col_opt2 = st.columns(2)
+        with col_opt1:
+            use_bull = st.toggle("10주선 시장 필터 적용", value=True)
+        with col_opt2:
+            send_push = st.toggle("메신저(텔레그램/디스코드) 동시 발송", value=True)
 
-        if run_btn:
-            t0 = time.perf_counter()
-            end_date = datetime.now().strftime("%Y-%m-%d")
-            fetch_start = (pd.Timestamp(end_date) - timedelta(days=WARMUP_DAYS)).strftime("%Y-%m-%d")
-
-            with st.status("계좌별 시장 지수 및 전 종목 주봉 데이터를 분석하고 있습니다...", expanded=True) as status_box:
-                st.write("1️⃣ 계좌별 시장 추세(10주선) 점검 중...")
-                bull_status = fetch_market_bull_status(end_date, INDEX_MA_WEEKS)
-                if not use_bull_filter:
-                    bull_status = {"KOSPI": True, "KOSDAQ": True, "ETF": True, "CRYPTO": True}
-
-                st.write("2️⃣ 일반계좌(주식) · 연금계좌(국내ETF) · 업비트계좌(코인) 유니버스 수집 중...")
-                df_stocks = load_general_account_stocks(MIN_MARCAP_STOCK)
-                df_etfs = load_pension_account_etfs(MIN_MARCAP_ETF)
-                df_cryptos = load_upbit_account_cryptos()
-
-                universe_df = pd.concat([df_stocks, df_etfs, df_cryptos], ignore_index=True)
-                tasks = [
-                    (row.Code, row.Name, row.Market, row.Account, fetch_start, end_date)
-                    for row in universe_df.itertuples(index=False)
-                ]
-
-                st.write(f"3️⃣ 총 {len(tasks)}개 대상 S2(VCP · 52주 신고가) 주봉 스캔 중...")
-                scanned_map = {}
+        if st.button("🚀 지금 실시간 종목 검색 실행", type="primary", use_container_width=True):
+            with st.status("계좌별 시장 추세 및 실시간 시세를 스캔 중입니다...", expanded=True) as status_box:
                 prog_bar = st.progress(0)
-                total_tasks = max(1, len(tasks))
-
-                with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-                    futures = [executor.submit(_worker_scan_ticker, t) for t in tasks]
-                    for idx_done, fut in enumerate(as_completed(futures), start=1):
-                        res = fut.result()
-                        if res is not None:
-                            scanned_map[res["code"]] = res
-                        if idx_done % 25 == 0 or idx_done == total_tasks:
-                            prog_bar.progress(min(1.0, idx_done / total_tasks))
-
-                st.write("4️⃣ 등록된 보유 종목(진입 평단가 기준) 매도 신호 점검 중...")
-                sell_alerts, keep_list = evaluate_holdings_sell_signals(
-                    st.session_state["holdings"], scanned_map, fetch_start, end_date
+                scan_res = execute_full_scan(
+                    st.session_state["holdings"],
+                    use_bull_filter=use_bull,
+                    progress_callback=lambda p: prog_bar.progress(p),
+                )
+                st.session_state["last_scan_result"] = scan_res
+                if send_push:
+                    send_messenger_notification(scan_res)
+                status_box.update(
+                    label=f"✅ 실시간 스캔 완료 ({scan_res['elapsed']}초 소요)",
+                    state="complete",
+                    expanded=False,
                 )
 
-                buy_recs = {"일반계좌": [], "연금계좌": [], "업비트계좌": []}
-                for res in scanned_map.values():
-                    if not res["is_buy"]:
-                        continue
-                    if not bull_status.get(res["market"], False):
-                        continue
-                    buy_recs[res["account"]].append(res)
-
-                for acc in buy_recs:
-                    buy_recs[acc].sort(key=lambda x: x["mom_12w_pct"], reverse=True)
-                    buy_recs[acc] = buy_recs[acc][:TOP_N_PER_ACCOUNT]
-
-                st.session_state["last_scan_result"] = {
-                    "end_date": end_date,
-                    "elapsed": round(time.perf_counter() - t0, 1),
-                    "bull_status": bull_status,
-                    "buy_recs": buy_recs,
-                    "sell_alerts": sell_alerts,
-                    "keep_list": keep_list,
-                }
-                status_box.update(label=f"✅ 스캔 완료! ({time.perf_counter() - t0:.1f}초 소요)", state="complete", expanded=False)
-
-        # 스캔 결과 화면 표시
         result = st.session_state.get("last_scan_result")
         if result:
             bull = result["bull_status"]
             st.info(
-                f"**기준일: {result['end_date']}** | 시장 추세(10주선): "
+                f"**조회 시각: {result['timestamp']}**\n\n"
+                f"시장 추세(10주선): "
                 f"일반(KOSPI {'🟢ON' if bull['KOSPI'] else '🔴OFF'} / KOSDAQ {'🟢ON' if bull['KOSDAQ'] else '🔴OFF'}) · "
                 f"연금(ETF {'🟢ON' if bull['ETF'] else '🔴OFF'}) · "
                 f"업비트(BTC {'🟢ON' if bull['CRYPTO'] else '🔴OFF'})"
             )
 
-            # [A] 매도(청산) 추천 섹션
-            st.subheader(f"🔴 보유 종목 매도(청산) 추천 ({len(result['sell_alerts'])}건)")
+            # [A] 보유 종목 매도(청산) 추천
+            st.subheader(f"🔴 보유 종목 매도 추천 ({len(result['sell_alerts'])}종목)")
             if not result["sell_alerts"]:
-                st.success("진입 평단가 기준 손절(-8%), 트레일링 익절, PSAR 이탈에 해당하는 매도 종목이 없습니다.")
+                st.success("등록된 보유 종목 중 손절(-8%), 트레일링 익절(+25% 후 2주저가 이탈), PSAR 이탈 종목이 없습니다.")
             else:
                 for s in result["sell_alerts"]:
                     with st.container(border=True):
-                        st.markdown(f"**[{s['account']}] {s['name']} ({s['code']})** — 수익률 `{s['return_pct']:+.2f}%`")
+                        st.markdown(
+                            f"**[{s['account']} 매도 추천] {s['name']} (`{s['code']}`)** · "
+                            f"수익률 `{s['return_pct']:+.2f}%`"
+                        )
                         st.write(
-                            f"- **진입 평단가:** {format_price(s['entry_price'], s['market'])} → "
-                            f"**현재가:** {format_price(s['current_price'], s['market'])} "
-                            f"(예상 청산가: {format_price(s['rec_exit_price'], s['market'])})"
+                            f"- **진입 평단가:** `{format_price(s['entry_price'], s['market'])}` | "
+                            f"**손절가(-8%):** `{format_price(s['stop_loss_price'], s['market'])}`\n"
+                            f"- **현재가:** `{format_price(s['current_price'], s['market'])}` "
+                            f"(예상 청산가 `{format_price(s['rec_exit_price'], s['market'])}`)"
                         )
                         st.error(f"**매도 선정 사유:** {s['sell_reason']}")
 
-            # [B] 계좌별 신규 매수 추천 섹션
+            # [B] 계좌별 신규 매수 추천
             st.subheader("🟢 계좌별 신규 매수 추천")
-            account_guides = [
-                ("일반계좌", "KOSPI · KOSDAQ 시총 3,000억↑ 개별주"),
-                ("연금계좌", "국내 상장 ETF 순자산 1,000억↑ (레버리지·인버스 제외)"),
-                ("업비트계좌", "업비트 KRW 마켓 시총 상위 가상화폐"),
+            account_meta = [
+                ("일반계좌", "KOSPI · KOSDAQ 시총 3,000억↑ 종목 → 일반계좌에서 매매 추천"),
+                ("연금계좌", "국내 상장 ETF 순자산 1,000억↑ (레버리지·인버스 제외) → 연금계좌에서 매매 추천"),
+                ("업비트계좌", "업비트 KRW 마켓 주요 코인 → 업비트계좌에서 매매 추천"),
             ]
-            for acc_name, acc_desc in account_guides:
+            for acc_name, acc_guide in account_meta:
                 recs = result["buy_recs"][acc_name]
-                st.markdown(f"#### 📌 {acc_name} ({acc_desc}) — {len(recs)}종목")
+                st.markdown(f"#### 📌 {acc_name} 매매 추천 ({len(recs)}종목)")
+                st.caption(acc_guide)
+
                 if not recs:
-                    st.caption("현재 장세 필터 및 S2(VCP · 52주 신고가 돌파) 조건을 통과한 신규 매수 종목이 없습니다.")
+                    st.write("현재 10주선 시장 필터 및 PSAR 복합 검색식 조건을 통과한 신규 매수 종목이 없습니다.")
                     continue
 
                 for rank, r in enumerate(recs, start=1):
                     with st.container(border=True):
                         st.markdown(
-                            f"**{rank}. {r['name']} (`{r['code']}` | {r['market']})** · "
+                            f"**{rank}. [{acc_name} 매수 추천] {r['name']} (`{r['code']}` | {r['market']})** · "
                             f"12주 모멘텀 `{r['mom_12w_pct']:+.2f}%`"
                         )
                         st.write(
                             f"- **권장 진입 평단가:** `{format_price(r['rec_entry_price'], r['market'])}` "
-                            f"(기준종가 {format_price(r['close'], r['market'])} / "
-                            f"매수상한 {format_price(r['max_limit_price'], r['market'])} / "
-                            f"손절선 {format_price(r['stop_loss_price'], r['market'])})"
+                            f"(현재 기준가 {format_price(r['close'], r['market'])} / 매수상한 {format_price(r['max_limit_price'], r['market'])})\n"
+                            f"- **손절가(-8%):** `{format_price(r['stop_loss_price'], r['market'])}` "
+                            f"(1차 PSAR 지지선: {format_price(r['psar'], r['market'])})"
                         )
                         st.info(f"**매수 선정 사유:** {r['buy_reason']}")
 
-            # [C] 보유 유지(HOLD) 종목 현황
+            # [C] 보유 유지(HOLD) 종목 모니터링
             if result["keep_list"]:
-                st.subheader(f"🔵 보유 유지(HOLD) 모니터링 ({len(result['keep_list'])}종목)")
+                st.subheader(f"🔵 보유 유지(HOLD) 현황 ({len(result['keep_list'])}종목)")
                 for k in result["keep_list"]:
                     st.write(
-                        f"- **[{k['account']}] {k['name']}({k['code']})** | "
+                        f"- **[{k['account']}] {k['name']} (`{k['code']}`)** | "
                         f"진입 평단가: `{format_price(k['entry_price'], k['market'])}` | "
-                        f"현재가: `{format_price(k['current_price'], k['market'])}` (`{k['return_pct']:+.2f}%`) | "
-                        f"손절가: {format_price(k['stop_loss_price'], k['market'])} | "
-                        f"PSAR 방어선: {format_price(k['psar'], k['market'])}"
+                        f"손절가: `{format_price(k['stop_loss_price'], k['market'])}` | "
+                        f"현재가: `{format_price(k['current_price'], k['market'])}` (`{k['return_pct']:+.2f}%`)"
                     )
 
+            # [D] 참고용: 검색기 PSAR 하향 이탈(Sell_Signal) 포착 종목
+            with st.expander("📉 참고: 금주 PSAR 하향 이탈(Sell_Signal) 포착 종목 보기"):
+                for acc_name in ["일반계좌", "연금계좌", "업비트계좌"]:
+                    s_list = result["market_sell_signals"][acc_name]
+                    st.markdown(f"**[{acc_name} 매도 신호 포착]**")
+                    if not s_list:
+                        st.caption("해당 계좌군에서 신규 PSAR 하향 이탈 종목이 없습니다.")
+                    for item in s_list:
+                        st.write(
+                            f"- **{item['name']} (`{item['code']}`)** | "
+                            f"기준 진입 평단가(참고): `{format_price(item['rec_entry_price'], item['market'])}` | "
+                            f"손절가(-8%): `{format_price(item['stop_loss_price'], item['market'])}` | "
+                            f"**선정 사유:** {item['market_sell_reason']}"
+                        )
+
     # --------------------------------------------------------------------------
-    # [탭 2] 보유 종목 & 진입 평단가 등록·삭제 (터미널 명령어 대체 UI)
+    # [탭 2] 보유 종목 & 진입 평단가 등록 · 관리
     # --------------------------------------------------------------------------
     with tab_holdings:
         st.subheader("➕ 매수 체결 종목 & 진입 평단가 등록")
-        st.caption("여기에 등록한 진입 평단가를 기준으로 매도(손절 -8% / 트레일링 익절 / PSAR 이탈) 알림을 계산합니다.")
+        st.caption("매수 후 체결된 진입 평단가를 등록하면 손절가(-8%), +25% 트레일링 익절, PSAR 이탈 시 매도 알림을 띄워줍니다.")
 
         with st.form("add_holding_form", clear_on_submit=True):
             acc_input = st.selectbox("매매 계좌 선택", ["일반계좌", "연금계좌", "업비트계좌"])
-            code_input = st.text_input("종목코드 (예: 삼성전자 005930 / ETF 360750 / 업비트 KRW-BTC)")
+            code_input = st.text_input("종목코드 (예: 삼성전자 005930 / 국내ETF 360750 / 업비트 KRW-BTC)")
             name_input = st.text_input("종목명 (예: 삼성전자, TIGER 미국S&P500, 비트코인)")
-            col1, col2 = st.columns(2)
-            with col1:
+            c1, c2 = st.columns(2)
+            with c1:
                 price_input = st.number_input("진입 평단가 (원)", min_value=0.0, step=100.0, format="%.2f")
-            with col2:
+            with c2:
                 qty_input = st.number_input("보유 수량", min_value=0.0, step=1.0, format="%.4f")
 
-            submitted = st.form_submit_button("💾 보유 종목 저장", use_container_width=True)
-            if submitted:
+            if st.form_submit_button("💾 보유 종목 등록 및 손절가 자동 계산", use_container_width=True):
                 clean_code = code_input.strip().upper()
                 if not clean_code or price_input <= 0:
-                    st.error("종목코드와 진입 평단가(0원 초과)를 정확히 입력해 주세요.")
+                    st.error("종목코드와 진입 평단가(0원 초과)를 입력해 주세요.")
                 else:
                     if acc_input == "업비트계좌" and not clean_code.startswith("KRW-"):
                         clean_code = f"KRW-{clean_code}"
@@ -762,6 +917,7 @@ def main():
 
                     mkt = "CRYPTO" if acc_input == "업비트계좌" else ("ETF" if acc_input == "연금계좌" else "KOSPI")
                     clean_name = name_input.strip() if name_input.strip() else clean_code
+                    calc_stop = price_input * (1.0 + HARD_STOP_LOSS_PCT)
 
                     st.session_state["holdings"] = [
                         h for h in st.session_state["holdings"]
@@ -777,53 +933,68 @@ def main():
                         "peak_price": float(price_input),
                         "quantity": float(qty_input),
                     })
-                    persist_holdings()
-                    st.success(f"[{acc_input}] {clean_name}({clean_code}) | 진입 평단가 {price_input:,.2f}원 등록 완료!")
+                    save_holdings_to_disk(st.session_state["holdings"])
+                    st.success(
+                        f"[{acc_input}] {clean_name}({clean_code}) 등록 완료! "
+                        f"(진입 평단가: {price_input:,.2f}원 / 손절가: {calc_stop:,.2f}원)"
+                    )
 
         st.divider()
-        st.subheader(f"📋 현재 등록된 보유 종목 ({len(st.session_state['holdings'])}종목)")
-
+        st.subheader(f"📋 등록된 보유 종목 목록 ({len(st.session_state['holdings'])}종목)")
         if not st.session_state["holdings"]:
-            st.info("등록된 보유 종목이 없습니다. 위 폼에서 매수한 종목과 진입 평단가를 등록해 주세요.")
+            st.info("등록된 보유 종목이 없습니다.")
         else:
             for idx_h, h in enumerate(st.session_state["holdings"]):
-                c1, c2 = st.columns([4, 1])
-                with c1:
+                ep = float(h["entry_price"])
+                sl = ep * (1.0 + HARD_STOP_LOSS_PCT)
+                col_a, col_b = st.columns([4, 1])
+                with col_a:
                     st.write(
-                        f"**[{h['account']}] {h['name']} (`{h['code']}`)** — "
-                        f"진입 평단가: `{float(h['entry_price']):,.2f}원` | 수량: `{h.get('quantity', 0)}`"
+                        f"**[{h['account']}] {h['name']} (`{h['code']}`)**\n"
+                        f"진입 평단가: `{ep:,.2f}원` | 손절가(-8%): `{sl:,.2f}원` | 수량: `{h.get('quantity', 0)}`"
                     )
-                with c2:
+                with col_b:
                     if st.button("삭제", key=f"del_{idx_h}_{h['code']}"):
                         st.session_state["holdings"].pop(idx_h)
-                        persist_holdings()
+                        save_holdings_to_disk(st.session_state["holdings"])
                         st.rerun()
 
-        # Streamlit Cloud 재부팅 대비 JSON 백업/복원
         st.divider()
-        st.caption("💡 Streamlit Cloud는 앱 재시작 시 서버 파일이 초기화될 수 있으므로 JSON 백업을 권장합니다.")
-        b_col1, b_col2 = st.columns(2)
-        with b_col1:
+        b1, b2 = st.columns(2)
+        with b1:
             st.download_button(
-                label="⬇️ 보유목록 백업 다운로드 (holdings.json)",
+                label="⬇️ 보유목록 백업 (holdings.json)",
                 data=json.dumps(st.session_state["holdings"], ensure_ascii=False, indent=2),
                 file_name="holdings.json",
                 mime="application/json",
                 use_container_width=True,
             )
-        with b_col2:
-            uploaded_file = st.file_uploader("⬆️ 백업 파일 복원", type=["json"], label_visibility="collapsed")
-            if uploaded_file is not None:
+        with b2:
+            up_file = st.file_uploader("⬆️ 백업 복원", type=["json"], label_visibility="collapsed")
+            if up_file is not None:
                 try:
-                    loaded = json.load(uploaded_file)
+                    loaded = json.load(up_file)
                     if isinstance(loaded, list):
                         st.session_state["holdings"] = loaded
-                        persist_holdings()
-                        st.success("보유 목록 복원 완료!")
+                        save_holdings_to_disk(loaded)
+                        st.success("복원 완료!")
                         st.rerun()
                 except Exception:
                     st.error("올바른 JSON 파일이 아닙니다.")
 
 
+# ==============================================================================
+# 9. 실행 진입점 (Streamlit 웹앱 기본 / GitHub Actions CLI 스케줄 실행 지원)
+# ==============================================================================
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--cli", action="store_true")
+    args, _ = parser.parse_known_args()
+
+    if args.cli:
+        holdings_cli = load_holdings_from_disk()
+        res_cli = execute_full_scan(holdings_cli, use_bull_filter=True)
+        sent = send_messenger_notification(res_cli)
+        print(f"[{res_cli['timestamp']}] 스캔 완료 (메신저 발송: {sent})")
+    else:
+        run_streamlit_app()
