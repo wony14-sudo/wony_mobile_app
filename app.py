@@ -1,6 +1,8 @@
 import argparse
+import io
 import json
 import os
+import re
 import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -12,6 +14,13 @@ import pandas as pd
 import requests
 import streamlit as st
 from bs4 import BeautifulSoup
+from PIL import Image
+
+try:
+    from rapidocr_onnxruntime import RapidOCR
+    HAS_RAPIDOCR = True
+except ImportError:
+    HAS_RAPIDOCR = False
 
 warnings.filterwarnings("ignore")
 
@@ -84,12 +93,30 @@ HARD_STOP_LOSS_PCT = -0.08             # 진입 평단가 대비 -8% 이탈 시 
 SLIPPAGE_RATE = 0.001                  # 편도 슬리피지 (0.1%)
 MAX_CHASE_GAP_PCT = 0.025              # 시가 갭상승 허용 상한 (+2.5% 이내 지정가 권장)
 
-# 업비트 KRW 마켓 모니터링 대상 (시총 상위 주요 가상화폐)
+# 업비트 KRW 마켓 모니터링 대상 및 한글 종목명 매핑
 UPBIT_CRYPTO_LIST = [
     "KRW-BTC", "KRW-ETH", "KRW-XRP", "KRW-SOL", "KRW-DOGE",
     "KRW-ADA", "KRW-TRX", "KRW-AVAX", "KRW-LINK", "KRW-SUI",
     "KRW-XLM", "KRW-HBAR", "KRW-SHIB", "KRW-BCH", "KRW-DOT",
 ]
+
+CRYPTO_KR_NAME_MAP = {
+    "KRW-BTC": "비트코인",
+    "KRW-ETH": "이더리움",
+    "KRW-XRP": "리플",
+    "KRW-SOL": "솔라나",
+    "KRW-DOGE": "도지코인",
+    "KRW-ADA": "에이다",
+    "KRW-TRX": "트론",
+    "KRW-AVAX": "아발란체",
+    "KRW-LINK": "체인링크",
+    "KRW-SUI": "수이",
+    "KRW-XLM": "스텔라루멘",
+    "KRW-HBAR": "헤데라",
+    "KRW-SHIB": "시바이누",
+    "KRW-BCH": "비트코인캐시",
+    "KRW-DOT": "폴카닷",
+}
 
 HOLDINGS_FILE = "holdings.json"
 SENT_LOG_FILE = "sent_alerts_log.json"
@@ -104,7 +131,7 @@ def get_kst_now() -> datetime:
 
 def is_stock_market_open(now_kst: datetime) -> bool:
     """국내 주식·ETF 장중 시간 판별 (평일 08:00 ~ 20:00 KST)"""
-    if now_kst.weekday() >= 5:  # 토요일(5), 일요일(6) 휴장
+    if now_kst.weekday() >= 5:
         return False
     hm = now_kst.hour * 100 + now_kst.minute
     return STOCK_MARKET_OPEN_HM <= hm <= STOCK_MARKET_CLOSE_HM
@@ -169,13 +196,22 @@ def calculate_rsi(close: pd.Series, period: int = 14) -> pd.Series:
     return 100 - (100 / (1 + rs))
 
 
-def format_price(px: float, market: str) -> str:
+def format_price(px: float, market: str = "KOSPI") -> str:
     """자산군별 원화 단가 표기"""
     if pd.isna(px):
         return "-"
     if market == "CRYPTO" and px < 1000:
         return f"{px:,.2f}원"
     return f"{px:,.0f}원"
+
+
+def format_qty(qty: float) -> str:
+    """보유 수량 표기 (정수는 정수형, 소수는 4자리)"""
+    if pd.isna(qty):
+        return "0"
+    if float(qty).is_integer():
+        return f"{int(qty):,}"
+    return f"{qty:,.4f}"
 
 
 # ==============================================================================
@@ -233,7 +269,7 @@ def fetch_naver_marcap(min_marcap_won: int) -> pd.DataFrame:
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_general_account_stocks(min_marcap: int) -> pd.DataFrame:
-    """[일반계좌 매매 대상] KOSPI 및 KOSDAQ 시총 3,000억 원 이상 종목"""
+    """[일반계좌 매매 대상] KOSPI 및 KOSDAQ 시총 기준 종목"""
     try:
         krx = fdr.StockListing("KRX")
         code_col = "Code" if "Code" in krx.columns else "Symbol"
@@ -318,9 +354,10 @@ def load_upbit_account_cryptos() -> pd.DataFrame:
     rows = []
     for market_code in UPBIT_CRYPTO_LIST:
         sym = market_code.replace("KRW-", "")
+        kr_name = CRYPTO_KR_NAME_MAP.get(market_code, f"{sym}/KRW")
         rows.append({
             "Code": market_code,
-            "Name": f"{sym}/KRW",
+            "Name": kr_name,
             "Market": "CRYPTO",
             "Account": "업비트계좌",
             "Marcap": np.inf,
@@ -328,8 +365,302 @@ def load_upbit_account_cryptos() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_symbol_lookup_catalog() -> dict:
+    """OCR 추출 및 표 편집 시 종목명 <-> 종목코드/계좌 자동 매칭 사전"""
+    by_code = {}
+    by_norm_name = {}
+
+    df_stocks = load_general_account_stocks(0)
+    df_etfs = load_pension_account_etfs(0)
+    df_cryptos = load_upbit_account_cryptos()
+
+    for df_part in [df_etfs, df_stocks, df_cryptos]:
+        if df_part is None or df_part.empty:
+            continue
+        for row in df_part.itertuples(index=False):
+            code = str(row.Code).strip().upper()
+            name = str(row.Name).strip()
+            acc = str(row.Account).strip()
+            mkt = str(row.Market).strip()
+            info = {"code": code, "name": name, "account": acc, "market": mkt}
+            by_code[code] = info
+            norm_n = re.sub(r"\s+", "", name).upper()
+            if norm_n:
+                by_norm_name[norm_n] = info
+
+    # 업비트 영문 심볼 및 한글 별칭 추가 등록
+    for m_code, kr_name in CRYPTO_KR_NAME_MAP.items():
+        sym = m_code.replace("KRW-", "")
+        info = {"code": m_code, "name": kr_name, "account": "업비트계좌", "market": "CRYPTO"}
+        by_code[m_code] = info
+        by_code[sym] = info
+        by_norm_name[kr_name] = info
+        by_norm_name[sym] = info
+        by_norm_name[f"{sym}/KRW"] = info
+
+    return {"by_code": by_code, "by_norm_name": by_norm_name}
+
+
 # ==============================================================================
-# 4. 실시간 시세 수집 및 계좌별 시장 추세(주봉 10주선) 필터
+# 4. 계좌잔고 캡쳐화면 OCR 자동 스캔 및 파싱 엔진
+# ==============================================================================
+@st.cache_resource(show_spinner=False)
+def get_ocr_engine():
+    if not HAS_RAPIDOCR:
+        return None
+    return RapidOCR()
+
+
+def _parse_numeric_tokens(text: str) -> list[tuple[float, bool]]:
+    """문자열에서 숫자 추출 (퍼센트 여부 함께 반환)"""
+    results = []
+    # 예: 58,400 / 142,500,000 / 0.0520 / -3.45%
+    for match in re.finditer(r"([+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?|[+-]?\d+(?:\.\d+)?)\s*(%?)", text):
+        raw_num = match.group(1).replace(",", "")
+        is_pct = match.group(2) == "%"
+        try:
+            val = float(raw_num)
+            results.append((val, is_pct))
+        except ValueError:
+            continue
+    return results
+
+
+def parse_balance_screenshot(image_bytes: bytes) -> pd.DataFrame:
+    """계좌잔고 캡쳐 이미지에서 보유 종목(계좌/코드/종목명/평단가/수량) 추출"""
+    columns = ["선택", "계좌 구분", "종목코드", "종목명", "진입 평단가 (원)", "보유 수량", "손절가 (-8%)"]
+    engine = get_ocr_engine()
+    if engine is None:
+        return pd.DataFrame(columns=columns)
+
+    pil_img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    img_np = np.array(pil_img)
+    ocr_result, _ = engine(img_np)
+
+    if not ocr_result:
+        return pd.DataFrame(columns=columns)
+
+    # 박스 중심 좌표 기준 위->아래, 왼->오 정렬 및 행(Row) 그룹화
+    items = []
+    for box, txt, score in ocr_result:
+        if score < 0.45 or not str(txt).strip():
+            continue
+        ys = [pt[1] for pt in box]
+        xs = [pt[0] for pt in box]
+        items.append({
+            "y": float(np.mean(ys)),
+            "x": float(np.min(xs)),
+            "text": str(txt).strip(),
+        })
+
+    items.sort(key=lambda d: (d["y"], d["x"]))
+    lines = []
+    for it in items:
+        if not lines or abs(it["y"] - lines[-1]["y"]) > 18:
+            lines.append({"y": it["y"], "parts": [it]})
+        else:
+            lines[-1]["parts"].append(it)
+
+    text_lines = []
+    for ln in lines:
+        ln["parts"].sort(key=lambda d: d["x"])
+        text_lines.append(" ".join(p["text"] for p in ln["parts"]))
+
+    catalog = get_symbol_lookup_catalog()
+    by_code = catalog["by_code"]
+    by_norm_name = catalog["by_norm_name"]
+
+    # 너무 짧은 일반 단어 오인식 방지용 필터
+    ignore_words = {
+        "일반계좌", "연금계좌", "업비트", "잔고", "보유", "평가손익", "수익률",
+        "매입단가", "평균단가", "현재가", "평가금액", "매입금액", "수량", "가능",
+        "주식", "코인", "자산", "원화", "주문", "관심", "차트", "호가",
+    }
+
+    # 길이가 긴 종목명부터 우선 매칭
+    sorted_names = sorted(
+        [k for k in by_norm_name.keys() if len(k) >= 2 and k not in ignore_words],
+        key=len,
+        reverse=True,
+    )
+
+    detected_hits = []
+    for idx, line_str in enumerate(text_lines):
+        norm_line = re.sub(r"\s+", "", line_str).upper()
+        matched_info = None
+
+        # 1) 6자리 종목코드 또는 KRW-XXX 패턴 우선 검색
+        code_m = re.search(r"\b(\d{6})\b", line_str)
+        if code_m and code_m.group(1) in by_code:
+            matched_info = by_code[code_m.group(1)]
+
+        if matched_info is None:
+            krw_m = re.search(r"\b(KRW-[A-Z0-9]{2,10})\b", norm_line)
+            if krw_m and krw_m.group(1) in by_code:
+                matched_info = by_code[krw_m.group(1)]
+
+        # 2) 종목명 매칭
+        if matched_info is None:
+            for cand_name in sorted_names:
+                if cand_name in norm_line:
+                    matched_info = by_norm_name[cand_name]
+                    break
+
+        if matched_info is not None:
+            detected_hits.append((idx, matched_info))
+
+    # 연속 중복 검출 제거
+    unique_hits = []
+    seen_codes = set()
+    for line_idx, info in detected_hits:
+        if info["code"] not in seen_codes:
+            seen_codes.add(info["code"])
+            unique_hits.append((line_idx, info))
+
+    extracted_rows = []
+    for h_i, (start_idx, info) in enumerate(unique_hits):
+        next_hit_idx = unique_hits[h_i + 1][0] if (h_i + 1) < len(unique_hits) else min(len(text_lines), start_idx + 4)
+        block_lines = text_lines[start_idx : min(next_hit_idx, start_idx + 4)]
+        block_text = " | ".join(block_lines)
+
+        # 종목코드(6자리 정수)는 숫자 후보에서 제외
+        cleaned_block = re.sub(rf"\b{re.escape(info['code'])}\b", "", block_text)
+
+        num_tokens = []
+        for val, is_pct in _parse_numeric_tokens(cleaned_block):
+            if is_pct or val <= 0:
+                continue
+            num_tokens.append(val)
+
+        entry_px = 0.0
+        qty_val = 0.0
+
+        # 라벨 기반 명시적 추출 시도 (예: 평단가 58,400 / 수량 120)
+        px_label_m = re.search(r"(?:매입단가|평균단가|매수평균가|평단가|매입가)\s*[:：]?\s*([\d,]+(?:\.\d+)?)", cleaned_block)
+        qty_label_m = re.search(r"(?:보유수량|잔고수량|보유|수량)\s*[:：]?\s*([\d,]+(?:\.\d+)?)", cleaned_block)
+
+        if px_label_m:
+            entry_px = float(px_label_m.group(1).replace(",", ""))
+        if qty_label_m:
+            qty_val = float(qty_label_m.group(1).replace(",", ""))
+
+        # 라벨이 없는 모바일 카드 UI인 경우 (예: 삼성전자 58,400 120 / 비트코인 142,500,000 0.0520)
+        if (entry_px == 0.0 or qty_val == 0.0) and num_tokens:
+            if len(num_tokens) >= 3:
+                # A * B ≈ C (평단가 * 수량 ≈ 매입/평가금액) 관계 탐색
+                found_pair = False
+                for i in range(len(num_tokens)):
+                    for j in range(len(num_tokens)):
+                        if i == j:
+                            continue
+                        p_cand, q_cand = num_tokens[i], num_tokens[j]
+                        prod = p_cand * q_cand
+                        for k in range(len(num_tokens)):
+                            if k in (i, j):
+                                continue
+                            tot_cand = num_tokens[k]
+                            if tot_cand > 0 and abs(prod - tot_cand) / tot_cand <= 0.15:
+                                entry_px = p_cand
+                                qty_val = q_cand
+                                found_pair = True
+                                break
+                        if found_pair:
+                            break
+                    if found_pair:
+                        break
+
+                if not found_pair:
+                    entry_px = num_tokens[0]
+                    qty_val = num_tokens[1]
+            elif len(num_tokens) == 2:
+                entry_px = num_tokens[0]
+                qty_val = num_tokens[1]
+            elif len(num_tokens) == 1:
+                entry_px = num_tokens[0]
+                qty_val = 1.0
+
+        stop_px = entry_px * (1.0 + HARD_STOP_LOSS_PCT)
+        extracted_rows.append({
+            "선택": True,
+            "계좌 구분": info["account"],
+            "종목코드": info["code"],
+            "종목명": info["name"],
+            "진입 평단가 (원)": round(entry_px, 2),
+            "보유 수량": round(qty_val, 4),
+            "손절가 (-8%)": format_price(stop_px, info["market"]),
+        })
+
+    return pd.DataFrame(extracted_rows, columns=columns)
+
+
+def normalize_edited_holdings_df(df: pd.DataFrame) -> pd.DataFrame:
+    """사용자가 표에서 수정·추가한 행의 종목코드/종목명 자동 보완 및 손절가(-8%) 재계산"""
+    columns = ["선택", "계좌 구분", "종목코드", "종목명", "진입 평단가 (원)", "보유 수량", "손절가 (-8%)"]
+    if df is None or df.empty:
+        return pd.DataFrame(columns=columns)
+
+    catalog = get_symbol_lookup_catalog()
+    by_code = catalog["by_code"]
+    by_norm_name = catalog["by_norm_name"]
+
+    normalized = []
+    for _, row in df.iterrows():
+        sel = bool(row.get("선택", True))
+        acc = str(row.get("계좌 구분", "일반계좌")).strip()
+        if acc not in ("일반계좌", "연금계좌", "업비트계좌"):
+            acc = "일반계좌"
+
+        code = str(row.get("종목코드", "") or "").strip().upper()
+        name = str(row.get("종목명", "") or "").strip()
+
+        if code.isdigit() and len(code) < 6 and acc in ("일반계좌", "연금계좌"):
+            code = code.zfill(6)
+
+        # 코드만 입력된 경우 종목명/계좌 자동 채움
+        if code and not name and code in by_code:
+            name = by_code[code]["name"]
+            if row.get("계좌 구분") in (None, ""):
+                acc = by_code[code]["account"]
+
+        # 종목명만 입력된 경우 종목코드/계좌 자동 채움
+        if name and not code:
+            norm_n = re.sub(r"\s+", "", name).upper()
+            if norm_n in by_norm_name:
+                code = by_norm_name[norm_n]["code"]
+                acc = by_norm_name[norm_n]["account"]
+
+        if acc == "업비트계좌" and code and not code.startswith("KRW-"):
+            code = f"KRW-{code}"
+
+        try:
+            entry_px = float(row.get("진입 평단가 (원)", 0.0) or 0.0)
+        except Exception:
+            entry_px = 0.0
+
+        try:
+            qty_val = float(row.get("보유 수량", 0.0) or 0.0)
+        except Exception:
+            qty_val = 0.0
+
+        mkt = "CRYPTO" if acc == "업비트계좌" else ("ETF" if acc == "연금계좌" else "KOSPI")
+        stop_px = entry_px * (1.0 + HARD_STOP_LOSS_PCT)
+
+        normalized.append({
+            "선택": sel,
+            "계좌 구분": acc,
+            "종목코드": code,
+            "종목명": name,
+            "진입 평단가 (원)": entry_px,
+            "보유 수량": qty_val,
+            "손절가 (-8%)": format_price(stop_px, mkt) if entry_px > 0 else "0원",
+        })
+
+    return pd.DataFrame(normalized, columns=columns)
+
+
+# ==============================================================================
+# 5. 실시간 시세 수집 및 계좌별 시장 추세(주봉 10주선) 필터
 # ==============================================================================
 def fetch_upbit_daily(market_code: str, start_date: str, end_date: str) -> pd.DataFrame:
     """업비트 실시간 일봉(현재가 포함) 수집"""
@@ -404,7 +735,7 @@ def fetch_market_bull_status(end_date: str, ma_weeks: int = 10, crypto_only: boo
 
 
 # ==============================================================================
-# 5. 주봉 복합 검색식 판정 및 선정 사유 · 진입 평단가 · 손절가 산출
+# 6. 주봉 복합 검색식 판정 및 선정 사유 · 진입 평단가 · 손절가 산출
 # ==============================================================================
 def evaluate_composite_screener(df_w: pd.DataFrame, market: str) -> dict | None:
     """백테스트 검색식 조건(PSAR+20주선+52주고가+수급+RSI) 실시간 판정"""
@@ -480,7 +811,6 @@ def evaluate_composite_screener(df_w: pd.DataFrame, market: str) -> dict | None:
     is_buy = bool(row["Buy_Signal"])
     is_psar_sell = bool(row["Sell_Signal"])
 
-    # 권장 진입 평단가 및 손절가(-8%) 계산
     rec_entry_price = close_px * (1.0 + SLIPPAGE_RATE)
     max_limit_price = close_px * (1.0 + MAX_CHASE_GAP_PCT)
     stop_loss_price = rec_entry_price * (1.0 + HARD_STOP_LOSS_PCT)
@@ -546,7 +876,7 @@ def _worker_scan_ticker(task: tuple):
 
 
 # ==============================================================================
-# 6. 보유 종목 & 텔레그램 중복 알림 방지 로그 관리
+# 7. 보유 종목 & 텔레그램 중복 알림 방지 로그 관리
 # ==============================================================================
 def load_json_file(path: str, default_val):
     if os.path.exists(path):
@@ -695,7 +1025,7 @@ def evaluate_holdings_sell_signals(holdings: list, scanned_map: dict, fetch_star
 
 
 # ==============================================================================
-# 7. 실시간 스캔 엔진 및 신규 포착 종목 텔레그램 리포트 발송
+# 8. 실시간 스캔 엔진 및 신규 포착 종목 텔레그램 리포트 발송
 # ==============================================================================
 def execute_full_scan(
     holdings: list,
@@ -798,7 +1128,6 @@ def dispatch_telegram_if_signals(result: dict, allow_duplicate: bool = False) ->
         "=" * 34,
     ]
 
-    # 매도(청산) 발생 종목 리포트
     if new_sells:
         lines.append(f"\n🔴 [보유 종목 매도 추천] ({len(new_sells)}종목)")
         for _, s in new_sells:
@@ -809,7 +1138,6 @@ def dispatch_telegram_if_signals(result: dict, allow_duplicate: bool = False) ->
                 f"  - 선정 사유: {s['sell_reason']}"
             )
 
-    # 계좌별 매수 발생 종목 리포트
     for acc in ["일반계좌", "연금계좌", "업비트계좌"]:
         items = new_buys[acc]
         if not items:
@@ -839,7 +1167,7 @@ def dispatch_telegram_if_signals(result: dict, allow_duplicate: bool = False) ->
 
 
 # ==============================================================================
-# 8. Streamlit 모바일 웹 UI 렌더링 (주식 08~20시 / 암호화폐 24시간 5분 오토 스캔)
+# 9. Streamlit 모바일 웹 UI 렌더링
 # ==============================================================================
 def run_streamlit_app():
     if "holdings" not in st.session_state:
@@ -848,10 +1176,15 @@ def run_streamlit_app():
     st.session_state.setdefault("ui_tg_token", DEFAULT_TELEGRAM_BOT_TOKEN)
     st.session_state.setdefault("ui_tg_chat_id", DEFAULT_TELEGRAM_CHAT_ID)
 
-    st.title("📈 PSAR 주도주 5분 오토 알림봇")
-    st.caption("주식·ETF(평일 08:00~20:00) · 암호화폐(24시간 상시) | 5분 자동 스캔 & 텔레그램 알림")
+    # 2단계 확인·수정용 작업 테이블 초기화
+    draft_cols = ["선택", "계좌 구분", "종목코드", "종목명", "진입 평단가 (원)", "보유 수량", "손절가 (-8%)"]
+    if "ocr_draft_df" not in st.session_state:
+        st.session_state["ocr_draft_df"] = pd.DataFrame(columns=draft_cols)
 
-    # 텔레그램 설정 및 테스트 패널 (기본 인증 정보 자동 적용됨)
+    st.title("📈 PSAR 주도주 5분 오토 알림봇")
+    st.caption("주식·ETF (평일 08:00~20:00) · 암호화폐 (24시간 상시) | 5분 자동 스캔 & 텔레그램 알림")
+
+    # 텔레그램 설정 및 테스트 패널
     with st.expander("⚙️ 텔레그램 알림 설정 및 테스트 (연동 완료)", expanded=False):
         st.caption("기본 텔레그램 봇 토큰과 Chat ID가 이미 반영되어 있습니다. 필요 시 변경 후 테스트할 수 있습니다.")
         tg_t_in = st.text_input("Telegram Bot Token", type="password", key="ui_tg_token")
@@ -868,7 +1201,7 @@ def run_streamlit_app():
             else:
                 st.error(test_msg)
 
-    tab_scan, tab_holdings = st.tabs(["⏱️ 5분 오토 스캔", "💼 보유종목 & 평단가 등록"])
+    tab_scan, tab_holdings = st.tabs(["⏱️ 5분 오토 스캔", "💼 보유종목 등록 (스캔 & 확인)"])
 
     # --------------------------------------------------------------------------
     # [탭 1] 주식(08:00~20:00) & 암호화폐(24시간) 5분 단위 자동 실행
@@ -882,7 +1215,6 @@ def run_streamlit_app():
             crypto_24h = st.toggle("🪙 암호화폐 24시간 상시 스캔", value=CRYPTO_ALWAYS_OPEN)
             allow_dup = st.toggle("🔁 이미 알림 보낸 종목도 재발송", value=False)
 
-        # 5분(300초)마다 자동 재실행되는 독립 프래그먼트
         @st.fragment(run_every=AUTO_SCAN_INTERVAL_SEC if auto_enabled else None)
         def auto_scanner_fragment():
             now_kst = get_kst_now()
@@ -1021,102 +1353,260 @@ def run_streamlit_app():
         auto_scanner_fragment()
 
     # --------------------------------------------------------------------------
-    # [탭 2] 보유 종목 & 진입 평단가 등록 · 관리
+    # [탭 2] 1단계 계좌잔고 캡쳐 스캔(OCR) -> 2단계 확인 및 수정 -> 일괄 등록
     # --------------------------------------------------------------------------
     with tab_holdings:
-        st.subheader("➕ 매수 체결 종목 & 진입 평단가 등록")
-        st.caption("매수 후 체결된 진입 평단가를 등록하면 5분 오토 스캔 시 손절가(-8%), +25% 트레일링 익절, PSAR 이탈 여부를 감시합니다.")
+        st.subheader("💼 계좌잔고 캡쳐 스캔 & 보유종목 등록")
+        st.caption("1단계로 계좌잔고 캡쳐화면을 올려 자동 스캔하고, 2단계에서 확인 및 수정하여 등록하세요.")
 
-        with st.form("add_holding_form", clear_on_submit=True):
-            acc_input = st.selectbox("매매 계좌 선택", ["일반계좌", "연금계좌", "업비트계좌"])
-            code_input = st.text_input("종목코드 (예: 삼성전자 005930 / 국내ETF 360750 / 업비트 KRW-BTC)")
-            name_input = st.text_input("종목명 (예: 삼성전자, TIGER 미국S&P500, 비트코인)")
-            c1, c2 = st.columns(2)
-            with c1:
-                price_input = st.number_input("진입 평단가 (원)", min_value=0.0, step=100.0, format="%.2f")
-            with c2:
-                qty_input = st.number_input("보유 수량", min_value=0.0, step=1.0, format="%.4f")
-
-            if st.form_submit_button("💾 보유 종목 등록 및 손절가 자동 계산", use_container_width=True):
-                clean_code = code_input.strip().upper()
-                if not clean_code or price_input <= 0:
-                    st.error("종목코드와 진입 평단가(0원 초과)를 입력해 주세요.")
-                else:
-                    if acc_input == "업비트계좌" and not clean_code.startswith("KRW-"):
-                        clean_code = f"KRW-{clean_code}"
-                    elif acc_input in ("일반계좌", "연금계좌") and clean_code.isdigit():
-                        clean_code = clean_code.zfill(6)
-
-                    mkt = "CRYPTO" if acc_input == "업비트계좌" else ("ETF" if acc_input == "연금계좌" else "KOSPI")
-                    clean_name = name_input.strip() if name_input.strip() else clean_code
-                    calc_stop = price_input * (1.0 + HARD_STOP_LOSS_PCT)
-
-                    st.session_state["holdings"] = [
-                        h for h in st.session_state["holdings"]
-                        if not (h["code"] == clean_code and h["account"] == acc_input)
-                    ]
-                    st.session_state["holdings"].append({
-                        "account": acc_input,
-                        "market": mkt,
-                        "code": clean_code,
-                        "name": clean_name,
-                        "entry_date": get_kst_now().strftime("%Y-%m-%d"),
-                        "entry_price": float(price_input),
-                        "peak_price": float(price_input),
-                        "quantity": float(qty_input),
-                    })
-                    save_json_file(HOLDINGS_FILE, st.session_state["holdings"])
-                    st.success(
-                        f"[{acc_input}] {clean_name}({clean_code}) 등록 완료! "
-                        f"(진입 평단가: {price_input:,.2f}원 / 손절가: {calc_stop:,.2f}원)"
-                    )
-
-        st.divider()
-        st.subheader(f"📋 등록된 보유 종목 목록 ({len(st.session_state['holdings'])}종목)")
-        if not st.session_state["holdings"]:
-            st.info("등록된 보유 종목이 없습니다.")
-        else:
-            for idx_h, h in enumerate(st.session_state["holdings"]):
-                ep = float(h["entry_price"])
-                sl = ep * (1.0 + HARD_STOP_LOSS_PCT)
-                col_a, col_b = st.columns([4, 1])
-                with col_a:
-                    st.write(
-                        f"**[{h['account']}] {h['name']} (`{h['code']}`)**\n"
-                        f"진입 평단가: `{ep:,.2f}원` | 손절가(-8%): `{sl:,.2f}원` | 수량: `{h.get('quantity', 0)}`"
-                    )
-                with col_b:
-                    if st.button("삭제", key=f"del_{idx_h}_{h['code']}"):
-                        st.session_state["holdings"].pop(idx_h)
-                        save_json_file(HOLDINGS_FILE, st.session_state["holdings"])
-                        st.rerun()
-
-        st.divider()
-        b1, b2 = st.columns(2)
-        with b1:
-            st.download_button(
-                label="⬇️ 보유목록 백업 (holdings.json)",
-                data=json.dumps(st.session_state["holdings"], ensure_ascii=False, indent=2),
-                file_name="holdings.json",
-                mime="application/json",
-                use_container_width=True,
+        # ======================================================================
+        # 1단계: 계좌잔고 캡쳐화면 자동 스캔 (OCR)
+        # ======================================================================
+        with st.container(border=True):
+            st.markdown("#### 📸 1단계: 계좌잔고 캡쳐화면 자동 스캔 (OCR)")
+            uploaded_img = st.file_uploader(
+                "계좌잔고 캡쳐 이미지 업로드 (PNG, JPG, WEBP)",
+                type=["png", "jpg", "jpeg", "webp"],
+                label_visibility="collapsed",
+                key="balance_screenshot_uploader",
             )
-        with b2:
-            up_file = st.file_uploader("⬆️ 백업 복원", type=["json"], label_visibility="collapsed")
-            if up_file is not None:
-                try:
-                    loaded = json.load(up_file)
-                    if isinstance(loaded, list):
-                        st.session_state["holdings"] = loaded
-                        save_json_file(HOLDINGS_FILE, loaded)
-                        st.success("복원 완료!")
-                        st.rerun()
-                except Exception:
-                    st.error("올바른 JSON 파일이 아닙니다.")
+
+            if uploaded_img is not None:
+                file_sig = f"{uploaded_img.name}_{uploaded_img.size}"
+                img_bytes = uploaded_img.getvalue()
+
+                if st.session_state.get("last_ocr_file_sig") != file_sig:
+                    with st.spinner("🔍 계좌잔고 캡쳐화면에서 종목·평단가·수량을 자동 인식하는 중..."):
+                        parsed_df = parse_balance_screenshot(img_bytes)
+                        st.session_state["ocr_draft_df"] = parsed_df
+                        st.session_state["last_ocr_file_sig"] = file_sig
+                        st.session_state["last_ocr_count"] = len(parsed_df)
+
+                col_prev, col_status = st.columns([1, 3])
+                with col_prev:
+                    st.image(img_bytes, width=140)
+                with col_status:
+                    if not HAS_RAPIDOCR:
+                        st.warning(
+                            "⚠️ `rapidocr-onnxruntime` 패키지가 설치되어 있지 않습니다. "
+                            "`requirements.txt`에 `rapidocr-onnxruntime`을 추가하시거나, 아래 2단계 표에서 직접 입력해 주세요."
+                        )
+                    else:
+                        ext_cnt = st.session_state.get("last_ocr_count", 0)
+                        if ext_cnt > 0:
+                            st.success(
+                                f"✅ 스캔 성공! 이미지에서 총 **{ext_cnt}개**의 보유 종목(평단가 및 수량)을 자동으로 추출했습니다."
+                            )
+                        else:
+                            st.warning(
+                                "⚠️ 이미지에서 종목명이나 평단가를 자동으로 찾지 못했습니다. "
+                                "화질이 선명한 잔고 화면으로 다시 올리시거나, 아래 2단계 표에서 **'➕ 종목 추가'**로 직접 입력해 주세요."
+                            )
+
+        # ======================================================================
+        # 2단계: 추출 결과 확인 및 수정
+        # ======================================================================
+        with st.container(border=True):
+            st.markdown("#### 🔍 2단계: 추출 결과 확인 및 수정")
+            st.caption("💡 인식된 정보가 정확한지 확인하시고, 오차가 있거나 누락된 수치는 표에서 직접 클릭하여 수정하세요.")
+
+            edited_df = st.data_editor(
+                st.session_state["ocr_draft_df"],
+                num_rows="dynamic",
+                use_container_width=True,
+                hide_index=True,
+                key="holdings_review_editor",
+                column_config={
+                    "선택": st.column_config.CheckboxColumn(
+                        "선택",
+                        help="일괄 등록할 종목을 선택하세요.",
+                        default=True,
+                        width="small",
+                    ),
+                    "계좌 구분": st.column_config.SelectboxColumn(
+                        "계좌 구분",
+                        options=["일반계좌", "연금계좌", "업비트계좌"],
+                        default="일반계좌",
+                        required=True,
+                    ),
+                    "종목코드": st.column_config.TextColumn(
+                        "종목코드",
+                        help="예: 005930, 360750, KRW-BTC",
+                    ),
+                    "종목명": st.column_config.TextColumn(
+                        "종목명",
+                        help="예: 삼성전자, TIGER 미국S&P500, 비트코인",
+                    ),
+                    "진입 평단가 (원)": st.column_config.NumberColumn(
+                        "진입 평단가 (원)",
+                        min_value=0.0,
+                        format="%,.2f",
+                    ),
+                    "보유 수량": st.column_config.NumberColumn(
+                        "보유 수량",
+                        min_value=0.0,
+                        format="%,.4f",
+                    ),
+                    "손절가 (-8%)": st.column_config.TextColumn(
+                        "손절가 (-8%)",
+                        disabled=True,
+                        help="진입 평단가 기준 -8% 손절 라인이 자동 계산됩니다.",
+                    ),
+                },
+            )
+
+            # 편집 내용 즉시 정규화(종목명<->코드 자동 매핑 및 손절가(-8%) 실시간 갱신)
+            normalized_df = normalize_edited_holdings_df(edited_df)
+            if not normalized_df.equals(st.session_state["ocr_draft_df"]):
+                st.session_state["ocr_draft_df"] = normalized_df
+                st.rerun()
+
+            selected_rows = normalized_df[normalized_df["선택"] == True] if not normalized_df.empty else normalized_df
+            selected_count = len(selected_rows)
+
+            col_add_btn, col_gap, col_save_btn = st.columns([1.3, 1.0, 2.7])
+            with col_add_btn:
+                if st.button("➕ 종목 추가", use_container_width=True):
+                    new_row = pd.DataFrame([{
+                        "선택": True,
+                        "계좌 구분": "일반계좌",
+                        "종목코드": "",
+                        "종목명": "",
+                        "진입 평단가 (원)": 0.0,
+                        "보유 수량": 0.0,
+                        "손절가 (-8%)": "0원",
+                    }])
+                    st.session_state["ocr_draft_df"] = pd.concat(
+                        [st.session_state["ocr_draft_df"], new_row], ignore_index=True
+                    )
+                    st.rerun()
+
+            with col_save_btn:
+                if st.button(
+                    f"💾 확인 완료 - 보유 종목 최종 일괄 등록 ({selected_count}건)",
+                    type="primary",
+                    use_container_width=True,
+                ):
+                    if selected_count == 0:
+                        st.error("등록할 종목을 1개 이상 선택해 주세요.")
+                    else:
+                        valid_added = []
+                        invalid_msgs = []
+                        for _, r in selected_rows.iterrows():
+                            acc_v = r["계좌 구분"]
+                            code_v = str(r["종목코드"]).strip().upper()
+                            name_v = str(r["종목명"]).strip()
+                            px_v = float(r["진입 평단가 (원)"])
+                            qty_v = float(r["보유 수량"])
+
+                            if not code_v and not name_v:
+                                invalid_msgs.append("종목코드 또는 종목명이 비어 있는 행이 있습니다.")
+                                continue
+                            if px_v <= 0:
+                                invalid_msgs.append(f"[{name_v or code_v}] 진입 평단가를 0원보다 크게 입력해 주세요.")
+                                continue
+
+                            if not code_v:
+                                code_v = name_v
+                            if not name_v:
+                                name_v = code_v
+
+                            mkt_v = "CRYPTO" if acc_v == "업비트계좌" else ("ETF" if acc_v == "연금계좌" else "KOSPI")
+                            valid_added.append({
+                                "account": acc_v,
+                                "market": mkt_v,
+                                "code": code_v,
+                                "name": name_v,
+                                "entry_date": get_kst_now().strftime("%Y-%m-%d"),
+                                "entry_price": px_v,
+                                "peak_price": px_v,
+                                "quantity": qty_v,
+                            })
+
+                        if invalid_msgs:
+                            for msg in invalid_msgs:
+                                st.error(msg)
+                        elif valid_added:
+                            updated_holdings = list(st.session_state["holdings"])
+                            for item in valid_added:
+                                updated_holdings = [
+                                    h for h in updated_holdings
+                                    if not (h["code"] == item["code"] and h["account"] == item["account"])
+                                ]
+                                updated_holdings.append(item)
+
+                            st.session_state["holdings"] = updated_holdings
+                            save_json_file(HOLDINGS_FILE, updated_holdings)
+                            st.success(f"✅ 총 {len(valid_added)}개 보유 종목이 최종 등록되었습니다!")
+
+        # ======================================================================
+        # 하단: 현재 등록된 보유 종목 현황 (4열 카드 구성) + 개별 삭제/백업
+        # ======================================================================
+        st.markdown(f"#### 📋 현재 등록된 보유 종목 현황 ({len(st.session_state['holdings'])}종목)")
+        if not st.session_state["holdings"]:
+            st.info("현재 등록된 보유 종목이 없습니다. 위 1·2단계를 통해 잔고를 등록해 주세요.")
+        else:
+            holdings_list = st.session_state["holdings"]
+            for start_i in range(0, len(holdings_list), 4):
+                cols = st.columns(4)
+                for offset in range(4):
+                    idx_h = start_i + offset
+                    if idx_h >= len(holdings_list):
+                        break
+                    h = holdings_list[idx_h]
+                    ep = float(h["entry_price"])
+                    qty = float(h.get("quantity", 0))
+                    mkt = h.get("market", "CRYPTO" if h["account"] == "업비트계좌" else ("ETF" if h["account"] == "연금계좌" else "KOSPI"))
+                    ep_disp = f"{ep:,.2f}" if (mkt == "CRYPTO" and ep < 1000) else f"{ep:,.0f}"
+                    qty_disp = format_qty(qty)
+
+                    with cols[offset]:
+                        with st.container(border=True):
+                            st.markdown(f"**{h['name']}**")
+                            st.caption(f"{ep_disp}, {qty_disp}")
+
+            with st.expander("🗑️ 보유 종목 개별 삭제 및 백업 · 복원 관리", expanded=False):
+                for idx_h, h in enumerate(st.session_state["holdings"]):
+                    ep = float(h["entry_price"])
+                    sl = ep * (1.0 + HARD_STOP_LOSS_PCT)
+                    c_info, c_del = st.columns([4, 1])
+                    with c_info:
+                        st.write(
+                            f"**[{h['account']}] {h['name']} (`{h['code']}`)** | "
+                            f"평단가: `{ep:,.2f}원` | 손절가(-8%): `{sl:,.2f}원` | 수량: `{format_qty(h.get('quantity', 0))}`"
+                        )
+                    with c_del:
+                        if st.button("삭제", key=f"del_registered_{idx_h}_{h['code']}"):
+                            st.session_state["holdings"].pop(idx_h)
+                            save_json_file(HOLDINGS_FILE, st.session_state["holdings"])
+                            st.rerun()
+
+                st.divider()
+                b1, b2 = st.columns(2)
+                with b1:
+                    st.download_button(
+                        label="⬇️ 보유목록 백업 (holdings.json)",
+                        data=json.dumps(st.session_state["holdings"], ensure_ascii=False, indent=2),
+                        file_name="holdings.json",
+                        mime="application/json",
+                        use_container_width=True,
+                    )
+                with b2:
+                    up_file = st.file_uploader("⬆️ 백업 복원", type=["json"], label_visibility="collapsed")
+                    if up_file is not None:
+                        try:
+                            loaded = json.load(up_file)
+                            if isinstance(loaded, list):
+                                st.session_state["holdings"] = loaded
+                                save_json_file(HOLDINGS_FILE, loaded)
+                                st.success("복원 완료!")
+                                st.rerun()
+                        except Exception:
+                            st.error("올바른 JSON 파일이 아닙니다.")
 
 
 # ==============================================================================
-# 9. 실행 진입점 (Streamlit 웹앱 기본 / CLI 스케줄 실행 겸용)
+# 10. 실행 진입점 (Streamlit 웹앱 기본 / CLI 스케줄 실행 겸용)
 # ==============================================================================
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(add_help=False)
