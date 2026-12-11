@@ -483,88 +483,92 @@ def get_gemini_api_key() -> str:
 def extract_holdings_with_gemini(image_bytes: bytes, api_key: str) -> tuple[pd.DataFrame, str]:
     """
     Gemini Vision API(gemini-3.8-flash / gemini-flash-latest)를 호출하여 계좌잔고 캡쳐화면에서
-    보유 종목(계좌구분, 종목코드, 종목명, 진입 평단가, 보유 수량)을 JSON 구조화 출력으로 정밀 추출
+    보유 종목(계좌구분, 종목코드, 종목명, 진입 평단가, 보유 수량)을 고속 JSON 구조화 출력으로 정밀 추출
     """
     columns = ["선택", "계좌 구분", "종목코드", "종목명", "진입 평단가 (원)", "보유 수량", "손절가 (-8%)"]
     if not api_key:
         return pd.DataFrame(columns=columns), "Gemini API Key가 입력되지 않았습니다."
 
-    # 고해상도 모바일 캡쳐 이미지를 선명도 유지 범위(최대 가로 1600px)로 최적화
+    # 모바일 캡쳐 이미지를 선명도 유지 및 고속 전송 범위(최대 가로 1280px)로 최적화
     pil_img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-    max_w = 1600
+    max_w = 1280
     if pil_img.width > max_w:
         ratio = max_w / float(pil_img.width)
         new_h = max(1, int(pil_img.height * ratio))
         pil_img = pil_img.resize((max_w, new_h), Image.Resampling.LANCZOS)
 
     buf = io.BytesIO()
-    pil_img.save(buf, format="JPEG", quality=92)
+    pil_img.save(buf, format="JPEG", quality=88)
     b64_image = base64.b64encode(buf.getvalue()).decode("utf-8")
 
     prompt = """
-당신은 한국 증권사(삼성증권 mPOP, 키움 영웅문, 미래에셋, 한국투자, NH나무, 토스증권 등) 및 업비트(Upbit) 계좌잔고 캡쳐 이미지에서 보유 종목 데이터를 100% 정확하게 추출하는 금융 데이터 파서입니다.
+한국 증권사(삼성증권 mPOP, 키움, 미래에셋, 한국투자, NH나무, 토스증권 등) 및 업비트(Upbit) 계좌잔고 캡쳐 이미지에서 보유 종목을 추출해 JSON 배열로 반환하세요.
 
-이미지 속 모든 보유 종목을 찾아 아래 규칙에 따라 JSON 배열로 추출하세요.
-
-[필수 추출 규칙]
-1. name (종목명): 화면에 표시된 종목명 또는 코인명을 정확히 추출하세요. (예: "삼성전자", "SK하이닉스", "TIGER 미국S&P500", "비트코인")
-2. code (종목코드): 화면에 6자리 숫자 코드(예: "005930")나 업비트 코드(예: "KRW-BTC")가 있으면 적고, 없으면 빈 문자열("")로 두세요.
-3. account (계좌 구분):
-   - 가상화폐(비트코인, 이더리움, 리플 등 업비트 화면)이면 "업비트계좌"
-   - 종목명에 KODEX, TIGER, ACE, SOL, RISE, KBSTAR, ARIRANG, HANARO, PLUS, TIMEFOLIO 등 ETF 브랜드가 포함되거나 연금/ISA/IRP 계좌 화면이면 "연금계좌"
-   - 그 외 일반 국내 주식이면 "일반계좌"
-4. entry_price (진입 평단가, 원 단위 숫자):
-   - 반드시 '매입단가', '평균단가', '매수평균가', '평단가', '매입가' 항목의 숫자를 추출하세요.
-   - 주의: '현재가', '평가금액', '매입금액', '평가손익', '수익률(%)'과 절대 혼동하지 마세요!
-   - 검증 팁: (진입 평단가 × 보유 수량)은 화면의 '매입금액'과 일치해야 합니다.
-5. quantity (보유 수량, 숫자):
-   - '보유수량', '잔고수량', '수량', '보유' 항목의 숫자를 추출하세요. (코인은 소수점 포함, 주식/ETF는 정수)
-6. 화면에 보이는 모든 보유 종목을 누락 없이 순서대로 포함하세요.
+[추출 규칙]
+1. name: 화면에 표시된 종목명 또는 코인명 (예: "삼성전자", "SK하이닉스", "TIGER 미국S&P500", "비트코인")
+2. code: 6자리 종목코드(예: "005930") 또는 업비트 코드(예: "KRW-BTC")가 보이면 기입, 없으면 ""
+3. account: 업비트/코인이면 "업비트계좌", ETF(KODEX, TIGER, ACE, SOL, RISE, KBSTAR, PLUS 등) 또는 연금계좌면 "연금계좌", 일반 국내주식은 "일반계좌"
+4. entry_price: 반드시 '매입단가', '평균단가', '매수평균가', '평단가', '매입가' 숫자만 추출 ('현재가', '평가금액', '매입금액'과 혼동 금지, entry_price × quantity ≈ 매입금액)
+5. quantity: '보유수량', '잔고수량', '수량', '보유' 숫자 추출
+6. 보이는 모든 보유 종목을 순서대로 누락 없이 포함하세요.
 """.strip()
 
-    payload = {
-        "contents": [
-            {
-                "parts": [
-                    {"text": prompt},
-                    {
-                        "inline_data": {
-                            "mime_type": "image/jpeg",
-                            "data": b64_image,
-                        }
+    base_gen_config = {
+        "temperature": 0.0,
+        "responseMimeType": "application/json",
+        "responseSchema": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "account": {
+                        "type": "STRING",
+                        "enum": ["일반계좌", "연금계좌", "업비트계좌"],
                     },
-                ]
-            }
-        ],
-        "generationConfig": {
-            "temperature": 0.0,
-            "responseMimeType": "application/json",
-            "responseSchema": {
-                "type": "ARRAY",
-                "items": {
-                    "type": "OBJECT",
-                    "properties": {
-                        "account": {
-                            "type": "STRING",
-                            "enum": ["일반계좌", "연금계좌", "업비트계좌"],
-                        },
-                        "code": {"type": "STRING"},
-                        "name": {"type": "STRING"},
-                        "entry_price": {"type": "NUMBER"},
-                        "quantity": {"type": "NUMBER"},
-                    },
-                    "required": ["account", "code", "name", "entry_price", "quantity"],
+                    "code": {"type": "STRING"},
+                    "name": {"type": "STRING"},
+                    "entry_price": {"type": "NUMBER"},
+                    "quantity": {"type": "NUMBER"},
                 },
+                "required": ["account", "code", "name", "entry_price", "quantity"],
             },
         },
     }
 
     last_err = ""
     raw_items = None
-    for model_name in ("gemini-3.8-flash", "gemini-flash-latest"):
+    attempts = [
+        ("gemini-3.8-flash", True),
+        ("gemini-3.8-flash", False),
+        ("gemini-flash-latest", True),
+        ("gemini-flash-latest", False),
+    ]
+
+    for model_name, disable_thinking in attempts:
+        gen_cfg = dict(base_gen_config)
+        if disable_thinking:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+
+        payload = {
+            "contents": [
+                {
+                    "parts": [
+                        {"text": prompt},
+                        {
+                            "inline_data": {
+                                "mime_type": "image/jpeg",
+                                "data": b64_image,
+                            }
+                        },
+                    ]
+                }
+            ],
+            "generationConfig": gen_cfg,
+        }
+
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
         try:
-            resp = requests.post(url, json=payload, timeout=30)
+            resp = requests.post(url, json=payload, timeout=(10, 90))
             if resp.status_code != 200:
                 try:
                     err_msg = resp.json().get("error", {}).get("message", resp.text[:200])
@@ -616,7 +620,6 @@ def extract_holdings_with_gemini(image_bytes: bytes, api_key: str) -> tuple[pd.D
         if not name and not code:
             continue
 
-        # 내부 종목 사전과 대조하여 종목코드 및 계좌구분 자동 보완
         norm_n = re.sub(r"\s+", "", name).upper()
         if code.isdigit() and len(code) < 6 and acc in ("일반계좌", "연금계좌"):
             code = code.zfill(6)
