@@ -16,11 +16,23 @@ import streamlit as st
 from bs4 import BeautifulSoup
 from PIL import Image
 
+OCR_IMPORT_ERRORS = []
+
 try:
     from rapidocr_onnxruntime import RapidOCR
     HAS_RAPIDOCR = True
-except ImportError:
+except Exception as e:
     HAS_RAPIDOCR = False
+    OCR_IMPORT_ERRORS.append(f"RapidOCR: {e}")
+
+try:
+    import pytesseract
+    HAS_TESSERACT = True
+except Exception as e:
+    HAS_TESSERACT = False
+    OCR_IMPORT_ERRORS.append(f"Tesseract: {e}")
+
+HAS_ANY_OCR = HAS_RAPIDOCR or HAS_TESSERACT
 
 warnings.filterwarnings("ignore")
 
@@ -466,13 +478,66 @@ def get_symbol_lookup_catalog() -> dict:
 
 
 # ==============================================================================
-# 4. 계좌잔고 캡쳐화면 OCR 자동 스캔 및 파싱 엔진 (리사이즈 고속화)
+# 4. 계좌잔고 캡쳐화면 OCR 자동 스캔 (RapidOCR + Tesseract 이중 백업 엔진)
 # ==============================================================================
 @st.cache_resource(show_spinner=False)
 def get_ocr_engine():
     if not HAS_RAPIDOCR:
         return None
-    return RapidOCR()
+    try:
+        return RapidOCR()
+    except Exception:
+        return None
+
+
+def _extract_ocr_items(pil_img: Image.Image) -> list[dict]:
+    """RapidOCR 우선 실행, 실패 시 Tesseract(kor+eng) 자동 실행"""
+    items = []
+    engine = get_ocr_engine()
+    if engine is not None:
+        try:
+            img_np = np.array(pil_img)
+            ocr_result, _ = engine(img_np)
+            if ocr_result:
+                for box, txt, score in ocr_result:
+                    if score < 0.45 or not str(txt).strip():
+                        continue
+                    ys = [pt[1] for pt in box]
+                    xs = [pt[0] for pt in box]
+                    items.append({
+                        "y": float(np.mean(ys)),
+                        "x": float(np.min(xs)),
+                        "text": str(txt).strip(),
+                    })
+            if items:
+                return items
+        except Exception:
+            pass
+
+    if HAS_TESSERACT:
+        try:
+            data = pytesseract.image_to_data(pil_img, lang="kor+eng", output_type=pytesseract.Output.DICT)
+            n = len(data.get("text", []))
+            for i in range(n):
+                txt = str(data["text"][i]).strip()
+                try:
+                    conf = float(data["conf"][i])
+                except Exception:
+                    conf = -1.0
+                if not txt or conf < 30:
+                    continue
+                top = float(data["top"][i])
+                height = float(data["height"][i])
+                left = float(data["left"][i])
+                items.append({
+                    "y": top + height / 2.0,
+                    "x": left,
+                    "text": txt,
+                })
+        except Exception:
+            pass
+
+    return items
 
 
 def _parse_numeric_tokens(text: str) -> list[tuple[float, bool]]:
@@ -492,11 +557,9 @@ def _parse_numeric_tokens(text: str) -> list[tuple[float, bool]]:
 def parse_balance_screenshot(image_bytes: bytes) -> pd.DataFrame:
     """계좌잔고 캡쳐 이미지에서 보유 종목(계좌/코드/종목명/평단가/수량) 고속 추출"""
     columns = ["선택", "계좌 구분", "종목코드", "종목명", "진입 평단가 (원)", "보유 수량", "손절가 (-8%)"]
-    engine = get_ocr_engine()
-    if engine is None:
+    if not HAS_ANY_OCR:
         return pd.DataFrame(columns=columns)
 
-    # 고해상도 모바일 캡쳐 리사이징 (OCR 속도 4~5배 향상)
     pil_img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     max_w = 1100
     if pil_img.width > max_w:
@@ -504,23 +567,9 @@ def parse_balance_screenshot(image_bytes: bytes) -> pd.DataFrame:
         new_h = max(1, int(pil_img.height * ratio))
         pil_img = pil_img.resize((max_w, new_h), Image.Resampling.LANCZOS)
 
-    img_np = np.array(pil_img)
-    ocr_result, _ = engine(img_np)
-
-    if not ocr_result:
+    items = _extract_ocr_items(pil_img)
+    if not items:
         return pd.DataFrame(columns=columns)
-
-    items = []
-    for box, txt, score in ocr_result:
-        if score < 0.45 or not str(txt).strip():
-            continue
-        ys = [pt[1] for pt in box]
-        xs = [pt[0] for pt in box]
-        items.append({
-            "y": float(np.mean(ys)),
-            "x": float(np.min(xs)),
-            "text": str(txt).strip(),
-        })
 
     items.sort(key=lambda d: (d["y"], d["x"]))
     lines = []
@@ -1214,7 +1263,7 @@ def dispatch_telegram_if_signals(result: dict, allow_duplicate: bool = False) ->
 
 
 # ==============================================================================
-# 9. Streamlit 모바일 웹 UI 렌더링 (초기 블로킹 없는 고속 렌더링)
+# 9. Streamlit 모바일 웹 UI 렌더링
 # ==============================================================================
 def run_streamlit_app():
     if "holdings" not in st.session_state:
@@ -1274,7 +1323,6 @@ def run_streamlit_app():
 
             manual_clicked = st.button("🚀 지금 즉시 전체 계좌 수동 검색", type="primary", use_container_width=True)
 
-            # 최초 페이지 접속 시 화면 렌더링 지연을 막기 위해 0프레임 스캔은 건너뛰고 5분 타이머/수동버튼에 반응
             is_first_render = not st.session_state.get("initial_ui_rendered", False)
             if is_first_render:
                 st.session_state["initial_ui_rendered"] = True
@@ -1401,7 +1449,7 @@ def run_streamlit_app():
         auto_scanner_fragment()
 
     # --------------------------------------------------------------------------
-    # [탭 2] 1단계 계좌잔고 캡쳐 스캔(OCR) -> 2단계 확인 및 수정 -> 일괄 등록 (독립 프래그먼트)
+    # [탭 2] 1단계 계좌잔고 캡쳐 스캔(OCR) -> 2단계 확인 및 수정 -> 일괄 등록
     # --------------------------------------------------------------------------
     with tab_holdings:
         @st.fragment
@@ -1431,10 +1479,12 @@ def run_streamlit_app():
                             st.session_state["last_ocr_file_sig"] = file_sig
                             st.session_state["last_ocr_count"] = len(parsed_df)
 
-                    if not HAS_RAPIDOCR:
+                    if not HAS_ANY_OCR:
+                        detail_err = " | ".join(OCR_IMPORT_ERRORS) if OCR_IMPORT_ERRORS else "OCR 라이브러리 미설치"
                         st.warning(
-                            "⚠️ `rapidocr-onnxruntime` 패키지가 설치되어 있지 않습니다. "
-                            "아래 2단계 표에서 **'➕ 종목 추가'**로 직접 입력해 주세요."
+                            "⚠️ 서버에 OCR 패키지가 아직 반영되지 않았습니다. "
+                            "GitHub 최상위 폴더에 `packages.txt`와 `requirements.txt`를 추가한 뒤 **Reboot app**을 실행해 주세요.\n\n"
+                            f"*(상세 로그: `{detail_err}`)*"
                         )
                     else:
                         ext_cnt = st.session_state.get("last_ocr_count", 0)
