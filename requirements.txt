@@ -5,6 +5,3 @@ numpy
 requests
 beautifulsoup4
 Pillow
-opencv-python-headless
-rapidocr-onnxruntime
-pytesseract
