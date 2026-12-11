@@ -561,7 +561,7 @@ def extract_holdings_with_gemini(image_bytes: bytes, api_key: str) -> tuple[pd.D
 
     last_err = ""
     raw_items = None
-    for model_name in ("gemini-2.5-flash", "gemini-2.0-flash"):
+    for model_name in ("gemini-3.8-flash", "gemini-flash-latest"):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
         try:
             resp = requests.post(url, json=payload, timeout=30)
