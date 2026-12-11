@@ -1,4 +1,5 @@
 import argparse
+import base64
 import io
 import json
 import os
@@ -16,34 +17,17 @@ import streamlit as st
 from bs4 import BeautifulSoup
 from PIL import Image
 
-OCR_IMPORT_ERRORS = []
-
-try:
-    from rapidocr_onnxruntime import RapidOCR
-    HAS_RAPIDOCR = True
-except Exception as e:
-    HAS_RAPIDOCR = False
-    OCR_IMPORT_ERRORS.append(f"RapidOCR: {e}")
-
-try:
-    import pytesseract
-    HAS_TESSERACT = True
-except Exception as e:
-    HAS_TESSERACT = False
-    OCR_IMPORT_ERRORS.append(f"Tesseract: {e}")
-
-HAS_ANY_OCR = HAS_RAPIDOCR or HAS_TESSERACT
-
 warnings.filterwarnings("ignore")
 
 # 한국 표준시 (KST = UTC+9) 고정 (Streamlit Cloud 해외 서버 시차 방지)
 KST = timezone(timedelta(hours=9))
 
 # ==============================================================================
-# 0. Streamlit 모바일 웹앱 기본 설정 및 텔레그램 기본 인증 정보
+# 0. Streamlit 모바일 웹앱 기본 설정 및 기본 인증 정보
 # ==============================================================================
 DEFAULT_TELEGRAM_BOT_TOKEN = "9083402426:AAHbzftS7ZvRE8_oV3aeTp0Fh0466M1pDJ4"
 DEFAULT_TELEGRAM_CHAT_ID = "560069996"
+DEFAULT_GEMINI_API_KEY = ""
 
 if "STREAMLIT_SERVER_PORT" in os.environ or os.getenv("RUN_CLI") != "1":
     try:
@@ -413,7 +397,7 @@ def load_upbit_account_cryptos() -> pd.DataFrame:
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def get_symbol_lookup_catalog() -> dict:
-    """OCR 추출 및 표 편집용 고속 종목 사전 (로컬 JSON 캐시 우선 사용)"""
+    """Gemini 추출 결과 검증 및 표 편집용 고속 종목 사전 (로컬 JSON 캐시 우선 사용)"""
     today_tag = get_kst_now().strftime("%Y-%m-%d")
     if os.path.exists(CATALOG_CACHE_FILE):
         try:
@@ -445,7 +429,6 @@ def get_symbol_lookup_catalog() -> dict:
             if norm_n:
                 by_norm_name[norm_n] = info
 
-    # 자주 쓰이는 축약 별칭 및 업비트 심볼 보강
     aliases = {
         "하이닉스": "000660",
         "SK하이닉스": "000660",
@@ -478,228 +461,195 @@ def get_symbol_lookup_catalog() -> dict:
 
 
 # ==============================================================================
-# 4. 계좌잔고 캡쳐화면 OCR 자동 스캔 (RapidOCR + Tesseract 이중 백업 엔진)
+# 4. Gemini Vision API 기반 계좌잔고 캡쳐 자동 추출 엔진
 # ==============================================================================
-@st.cache_resource(show_spinner=False)
-def get_ocr_engine():
-    if not HAS_RAPIDOCR:
-        return None
+def get_gemini_api_key() -> str:
+    """세션 입력값 -> 환경변수 -> st.secrets -> 기본값 순으로 Gemini API Key 조회"""
+    key = st.session_state.get("ui_gemini_api_key", "").strip()
+    if not key:
+        key = os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GOOGLE_API_KEY", "").strip()
     try:
-        return RapidOCR()
+        if not key and "GEMINI_API_KEY" in st.secrets:
+            key = str(st.secrets["GEMINI_API_KEY"]).strip()
+        if not key and "GOOGLE_API_KEY" in st.secrets:
+            key = str(st.secrets["GOOGLE_API_KEY"]).strip()
     except Exception:
-        return None
+        pass
+    if not key:
+        key = DEFAULT_GEMINI_API_KEY.strip()
+    return key
 
 
-def _extract_ocr_items(pil_img: Image.Image) -> list[dict]:
-    """RapidOCR 우선 실행, 실패 시 Tesseract(kor+eng) 자동 실행"""
-    items = []
-    engine = get_ocr_engine()
-    if engine is not None:
-        try:
-            img_np = np.array(pil_img)
-            ocr_result, _ = engine(img_np)
-            if ocr_result:
-                for box, txt, score in ocr_result:
-                    if score < 0.45 or not str(txt).strip():
-                        continue
-                    ys = [pt[1] for pt in box]
-                    xs = [pt[0] for pt in box]
-                    items.append({
-                        "y": float(np.mean(ys)),
-                        "x": float(np.min(xs)),
-                        "text": str(txt).strip(),
-                    })
-            if items:
-                return items
-        except Exception:
-            pass
-
-    if HAS_TESSERACT:
-        try:
-            data = pytesseract.image_to_data(pil_img, lang="kor+eng", output_type=pytesseract.Output.DICT)
-            n = len(data.get("text", []))
-            for i in range(n):
-                txt = str(data["text"][i]).strip()
-                try:
-                    conf = float(data["conf"][i])
-                except Exception:
-                    conf = -1.0
-                if not txt or conf < 30:
-                    continue
-                top = float(data["top"][i])
-                height = float(data["height"][i])
-                left = float(data["left"][i])
-                items.append({
-                    "y": top + height / 2.0,
-                    "x": left,
-                    "text": txt,
-                })
-        except Exception:
-            pass
-
-    return items
-
-
-def _parse_numeric_tokens(text: str) -> list[tuple[float, bool]]:
-    """문자열에서 숫자 추출 (퍼센트 여부 함께 반환)"""
-    results = []
-    for match in re.finditer(r"([+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?|[+-]?\d+(?:\.\d+)?)\s*(%?)", text):
-        raw_num = match.group(1).replace(",", "")
-        is_pct = match.group(2) == "%"
-        try:
-            val = float(raw_num)
-            results.append((val, is_pct))
-        except ValueError:
-            continue
-    return results
-
-
-def parse_balance_screenshot(image_bytes: bytes) -> pd.DataFrame:
-    """계좌잔고 캡쳐 이미지에서 보유 종목(계좌/코드/종목명/평단가/수량) 고속 추출"""
+def extract_holdings_with_gemini(image_bytes: bytes, api_key: str) -> tuple[pd.DataFrame, str]:
+    """
+    Gemini Vision API(gemini-2.5-flash)를 호출하여 계좌잔고 캡쳐화면에서
+    보유 종목(계좌구분, 종목코드, 종목명, 진입 평단가, 보유 수량)을 JSON 구조화 출력으로 정밀 추출
+    """
     columns = ["선택", "계좌 구분", "종목코드", "종목명", "진입 평단가 (원)", "보유 수량", "손절가 (-8%)"]
-    if not HAS_ANY_OCR:
-        return pd.DataFrame(columns=columns)
+    if not api_key:
+        return pd.DataFrame(columns=columns), "Gemini API Key가 입력되지 않았습니다."
 
+    # 고해상도 모바일 캡쳐 이미지를 선명도 유지 범위(최대 가로 1600px)로 최적화
     pil_img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-    max_w = 1100
+    max_w = 1600
     if pil_img.width > max_w:
         ratio = max_w / float(pil_img.width)
         new_h = max(1, int(pil_img.height * ratio))
         pil_img = pil_img.resize((max_w, new_h), Image.Resampling.LANCZOS)
 
-    items = _extract_ocr_items(pil_img)
-    if not items:
-        return pd.DataFrame(columns=columns)
+    buf = io.BytesIO()
+    pil_img.save(buf, format="JPEG", quality=92)
+    b64_image = base64.b64encode(buf.getvalue()).decode("utf-8")
 
-    items.sort(key=lambda d: (d["y"], d["x"]))
-    lines = []
-    for it in items:
-        if not lines or abs(it["y"] - lines[-1]["y"]) > 16:
-            lines.append({"y": it["y"], "parts": [it]})
-        else:
-            lines[-1]["parts"].append(it)
+    prompt = """
+당신은 한국 증권사(삼성증권 mPOP, 키움 영웅문, 미래에셋, 한국투자, NH나무, 토스증권 등) 및 업비트(Upbit) 계좌잔고 캡쳐 이미지에서 보유 종목 데이터를 100% 정확하게 추출하는 금융 데이터 파서입니다.
 
-    text_lines = []
-    for ln in lines:
-        ln["parts"].sort(key=lambda d: d["x"])
-        text_lines.append(" ".join(p["text"] for p in ln["parts"]))
+이미지 속 모든 보유 종목을 찾아 아래 규칙에 따라 JSON 배열로 추출하세요.
+
+[필수 추출 규칙]
+1. name (종목명): 화면에 표시된 종목명 또는 코인명을 정확히 추출하세요. (예: "삼성전자", "SK하이닉스", "TIGER 미국S&P500", "비트코인")
+2. code (종목코드): 화면에 6자리 숫자 코드(예: "005930")나 업비트 코드(예: "KRW-BTC")가 있으면 적고, 없으면 빈 문자열("")로 두세요.
+3. account (계좌 구분):
+   - 가상화폐(비트코인, 이더리움, 리플 등 업비트 화면)이면 "업비트계좌"
+   - 종목명에 KODEX, TIGER, ACE, SOL, RISE, KBSTAR, ARIRANG, HANARO, PLUS, TIMEFOLIO 등 ETF 브랜드가 포함되거나 연금/ISA/IRP 계좌 화면이면 "연금계좌"
+   - 그 외 일반 국내 주식이면 "일반계좌"
+4. entry_price (진입 평단가, 원 단위 숫자):
+   - 반드시 '매입단가', '평균단가', '매수평균가', '평단가', '매입가' 항목의 숫자를 추출하세요.
+   - 주의: '현재가', '평가금액', '매입금액', '평가손익', '수익률(%)'과 절대 혼동하지 마세요!
+   - 검증 팁: (진입 평단가 × 보유 수량)은 화면의 '매입금액'과 일치해야 합니다.
+5. quantity (보유 수량, 숫자):
+   - '보유수량', '잔고수량', '수량', '보유' 항목의 숫자를 추출하세요. (코인은 소수점 포함, 주식/ETF는 정수)
+6. 화면에 보이는 모든 보유 종목을 누락 없이 순서대로 포함하세요.
+""".strip()
+
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {"text": prompt},
+                    {
+                        "inline_data": {
+                            "mime_type": "image/jpeg",
+                            "data": b64_image,
+                        }
+                    },
+                ]
+            }
+        ],
+        "generationConfig": {
+            "temperature": 0.0,
+            "responseMimeType": "application/json",
+            "responseSchema": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "account": {
+                            "type": "STRING",
+                            "enum": ["일반계좌", "연금계좌", "업비트계좌"],
+                        },
+                        "code": {"type": "STRING"},
+                        "name": {"type": "STRING"},
+                        "entry_price": {"type": "NUMBER"},
+                        "quantity": {"type": "NUMBER"},
+                    },
+                    "required": ["account", "code", "name", "entry_price", "quantity"],
+                },
+            },
+        },
+    }
+
+    last_err = ""
+    raw_items = None
+    for model_name in ("gemini-2.5-flash", "gemini-2.0-flash"):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
+        try:
+            resp = requests.post(url, json=payload, timeout=30)
+            if resp.status_code != 200:
+                try:
+                    err_msg = resp.json().get("error", {}).get("message", resp.text[:200])
+                except Exception:
+                    err_msg = resp.text[:200]
+                last_err = f"Gemini API 오류 ({resp.status_code}): {err_msg}"
+                continue
+
+            res_json = resp.json()
+            candidates = res_json.get("candidates", [])
+            if not candidates:
+                last_err = "Gemini 응답에 결과가 비어 있습니다."
+                continue
+
+            text_out = candidates[0].get("content", {}).get("parts", [{}])[0].get("text", "").strip()
+            text_out = re.sub(r"^```(?:json)?\s*|\s*```$", "", text_out).strip()
+            parsed = json.loads(text_out)
+            if isinstance(parsed, list):
+                raw_items = parsed
+                break
+        except Exception as e:
+            last_err = f"Gemini 호출 예외: {e}"
+
+    if raw_items is None:
+        return pd.DataFrame(columns=columns), last_err or "Gemini 추출 실패"
 
     catalog = get_symbol_lookup_catalog()
     by_code = catalog["by_code"]
     by_norm_name = catalog["by_norm_name"]
 
-    ignore_words = {
-        "일반계좌", "연금계좌", "업비트", "잔고", "보유", "평가손익", "수익률",
-        "매입단가", "평균단가", "현재가", "평가금액", "매입금액", "수량", "가능",
-        "주식", "코인", "자산", "원화", "주문", "관심", "차트", "호가",
-    }
+    rows = []
+    for item in raw_items:
+        name = str(item.get("name", "") or "").strip()
+        code = str(item.get("code", "") or "").strip().upper()
+        acc = str(item.get("account", "일반계좌") or "일반계좌").strip()
+        if acc not in ("일반계좌", "연금계좌", "업비트계좌"):
+            acc = "일반계좌"
 
-    sorted_names = sorted(
-        [k for k in by_norm_name.keys() if len(k) >= 2 and k not in ignore_words],
-        key=len,
-        reverse=True,
-    )
+        try:
+            entry_px = float(str(item.get("entry_price", 0)).replace(",", ""))
+        except Exception:
+            entry_px = 0.0
 
-    detected_hits = []
-    for idx, line_str in enumerate(text_lines):
-        norm_line = re.sub(r"\s+", "", line_str).upper()
-        matched_info = None
+        try:
+            qty_val = float(str(item.get("quantity", 0)).replace(",", ""))
+        except Exception:
+            qty_val = 0.0
 
-        code_m = re.search(r"\b(\d{6})\b", line_str)
-        if code_m and code_m.group(1) in by_code:
-            matched_info = by_code[code_m.group(1)]
+        if not name and not code:
+            continue
 
-        if matched_info is None:
-            krw_m = re.search(r"\b(KRW-[A-Z0-9]{2,10})\b", norm_line)
-            if krw_m and krw_m.group(1) in by_code:
-                matched_info = by_code[krw_m.group(1)]
+        # 내부 종목 사전과 대조하여 종목코드 및 계좌구분 자동 보완
+        norm_n = re.sub(r"\s+", "", name).upper()
+        if code.isdigit() and len(code) < 6 and acc in ("일반계좌", "연금계좌"):
+            code = code.zfill(6)
 
-        if matched_info is None:
-            for cand_name in sorted_names:
-                if cand_name in norm_line:
-                    matched_info = by_norm_name[cand_name]
-                    break
+        if not code and norm_n in by_norm_name:
+            matched = by_norm_name[norm_n]
+            code = matched["code"]
+            if matched["account"] in ("연금계좌", "업비트계좌"):
+                acc = matched["account"]
+        elif code in by_code:
+            matched = by_code[code]
+            if not name:
+                name = matched["name"]
+            if matched["account"] in ("연금계좌", "업비트계좌"):
+                acc = matched["account"]
 
-        if matched_info is not None:
-            detected_hits.append((idx, matched_info))
+        if acc == "업비트계좌" and code and not code.startswith("KRW-"):
+            code = f"KRW-{code}"
 
-    unique_hits = []
-    seen_codes = set()
-    for line_idx, info in detected_hits:
-        if info["code"] not in seen_codes:
-            seen_codes.add(info["code"])
-            unique_hits.append((line_idx, info))
-
-    extracted_rows = []
-    for h_i, (start_idx, info) in enumerate(unique_hits):
-        next_hit_idx = unique_hits[h_i + 1][0] if (h_i + 1) < len(unique_hits) else min(len(text_lines), start_idx + 4)
-        block_lines = text_lines[start_idx : min(next_hit_idx, start_idx + 4)]
-        block_text = " | ".join(block_lines)
-
-        cleaned_block = re.sub(rf"\b{re.escape(info['code'])}\b", "", block_text)
-
-        num_tokens = []
-        for val, is_pct in _parse_numeric_tokens(cleaned_block):
-            if is_pct or val <= 0:
-                continue
-            num_tokens.append(val)
-
-        entry_px = 0.0
-        qty_val = 0.0
-
-        px_label_m = re.search(r"(?:매입단가|평균단가|매수평균가|평단가|매입가)\s*[:：]?\s*([\d,]+(?:\.\d+)?)", cleaned_block)
-        qty_label_m = re.search(r"(?:보유수량|잔고수량|보유|수량)\s*[:：]?\s*([\d,]+(?:\.\d+)?)", cleaned_block)
-
-        if px_label_m:
-            entry_px = float(px_label_m.group(1).replace(",", ""))
-        if qty_label_m:
-            qty_val = float(qty_label_m.group(1).replace(",", ""))
-
-        if (entry_px == 0.0 or qty_val == 0.0) and num_tokens:
-            if len(num_tokens) >= 3:
-                found_pair = False
-                for i in range(len(num_tokens)):
-                    for j in range(len(num_tokens)):
-                        if i == j:
-                            continue
-                        p_cand, q_cand = num_tokens[i], num_tokens[j]
-                        prod = p_cand * q_cand
-                        for k in range(len(num_tokens)):
-                            if k in (i, j):
-                                continue
-                            tot_cand = num_tokens[k]
-                            if tot_cand > 0 and abs(prod - tot_cand) / tot_cand <= 0.15:
-                                entry_px = p_cand
-                                qty_val = q_cand
-                                found_pair = True
-                                break
-                        if found_pair:
-                            break
-                    if found_pair:
-                        break
-
-                if not found_pair:
-                    entry_px = num_tokens[0]
-                    qty_val = num_tokens[1]
-            elif len(num_tokens) == 2:
-                entry_px = num_tokens[0]
-                qty_val = num_tokens[1]
-            elif len(num_tokens) == 1:
-                entry_px = num_tokens[0]
-                qty_val = 1.0
-
+        mkt = "CRYPTO" if acc == "업비트계좌" else ("ETF" if acc == "연금계좌" else "KOSPI")
         stop_px = entry_px * (1.0 + HARD_STOP_LOSS_PCT)
-        extracted_rows.append({
+
+        rows.append({
             "선택": True,
-            "계좌 구분": info["account"],
-            "종목코드": info["code"],
-            "종목명": info["name"],
+            "계좌 구분": acc,
+            "종목코드": code,
+            "종목명": name,
             "진입 평단가 (원)": round(entry_px, 2),
             "보유 수량": round(qty_val, 4),
-            "손절가 (-8%)": format_price(stop_px, info["market"]),
+            "손절가 (-8%)": format_price(stop_px, mkt) if entry_px > 0 else "0원",
         })
 
-    return pd.DataFrame(extracted_rows, columns=columns)
+    return pd.DataFrame(rows, columns=columns), ""
 
 
 def normalize_edited_holdings_df(df: pd.DataFrame) -> pd.DataFrame:
@@ -1271,6 +1221,8 @@ def run_streamlit_app():
 
     st.session_state.setdefault("ui_tg_token", DEFAULT_TELEGRAM_BOT_TOKEN)
     st.session_state.setdefault("ui_tg_chat_id", DEFAULT_TELEGRAM_CHAT_ID)
+    if "ui_gemini_api_key" not in st.session_state:
+        st.session_state["ui_gemini_api_key"] = get_gemini_api_key()
 
     draft_cols = ["선택", "계좌 구분", "종목코드", "종목명", "진입 평단가 (원)", "보유 수량", "손절가 (-8%)"]
     if "ocr_draft_df" not in st.session_state:
@@ -1279,8 +1231,15 @@ def run_streamlit_app():
     st.title("📈 PSAR 주도주 5분 오토 알림봇")
     st.caption("주식·ETF (평일 08:00~20:00) · 암호화폐 (24시간 상시) | 5분 자동 스캔 & 텔레그램 알림")
 
-    with st.expander("⚙️ 텔레그램 알림 설정 및 테스트 (연동 완료)", expanded=False):
-        st.caption("기본 텔레그램 봇 토큰과 Chat ID가 이미 반영되어 있습니다. 필요 시 변경 후 테스트할 수 있습니다.")
+    with st.expander("⚙️ 텔레그램 & Gemini API 설정", expanded=False):
+        st.caption("계좌잔고 캡쳐 자동 스캔용 Gemini API Key와 텔레그램 알림 정보를 관리합니다.")
+        st.text_input(
+            "Gemini API Key (계좌잔고 캡쳐 AI 추출용)",
+            type="password",
+            key="ui_gemini_api_key",
+            placeholder="AIzaSy... (Google AI Studio에서 발급)",
+        )
+        st.divider()
         tg_t_in = st.text_input("Telegram Bot Token", type="password", key="ui_tg_token")
         tg_c_in = st.text_input("Telegram Chat ID", key="ui_tg_chat_id")
         if st.button("📨 텔레그램 연결 테스트 발송", use_container_width=True):
@@ -1449,19 +1408,33 @@ def run_streamlit_app():
         auto_scanner_fragment()
 
     # --------------------------------------------------------------------------
-    # [탭 2] 1단계 계좌잔고 캡쳐 스캔(OCR) -> 2단계 확인 및 수정 -> 일괄 등록
+    # [탭 2] 1단계 계좌잔고 캡쳐 Gemini AI 스캔 -> 2단계 확인 및 수정 -> 일괄 등록
     # --------------------------------------------------------------------------
     with tab_holdings:
         @st.fragment
         def holdings_manager_fragment():
             st.subheader("💼 계좌잔고 캡쳐 스캔 & 보유종목 등록")
-            st.caption("1단계로 계좌잔고 캡쳐화면을 올려 자동 스캔하고, 2단계에서 확인 및 수정하여 등록하세요.")
+            st.caption("1단계로 계좌잔고 캡쳐화면을 올려 Gemini AI로 정밀 추출하고, 2단계에서 확인·수정하여 등록하세요.")
 
             # ==================================================================
-            # 1단계: 계좌잔고 캡쳐화면 자동 스캔 (OCR)
+            # 1단계: 계좌잔고 캡쳐화면 Gemini AI 자동 스캔
             # ==================================================================
             with st.container(border=True):
-                st.markdown("#### 📸 1단계: 계좌잔고 캡쳐화면 자동 스캔 (OCR)")
+                st.markdown("#### 📸 1단계: 계좌잔고 캡쳐화면 Gemini AI 자동 스캔")
+
+                active_gemini_key = get_gemini_api_key()
+                if not active_gemini_key:
+                    st.info("🔑 [Google AI Studio](https://aistudio.google.com/apikey)에서 발급받은 무료 Gemini API Key를 입력하면 캡쳐화면이 자동 스캔됩니다.")
+                    entered_key = st.text_input(
+                        "Gemini API Key 입력",
+                        type="password",
+                        placeholder="AIzaSy...",
+                        key="inline_gemini_key_input",
+                    )
+                    if entered_key.strip():
+                        st.session_state["ui_gemini_api_key"] = entered_key.strip()
+                        st.rerun()
+
                 uploaded_img = st.file_uploader(
                     "계좌잔고 캡쳐화면 업로드 (.png, .jpg, .jpeg, .webp)",
                     type=["png", "jpg", "jpeg", "webp"],
@@ -1469,34 +1442,37 @@ def run_streamlit_app():
                 )
 
                 if uploaded_img is not None:
-                    file_sig = f"{uploaded_img.name}_{uploaded_img.size}"
+                    active_gemini_key = get_gemini_api_key()
+                    file_sig = f"{uploaded_img.name}_{uploaded_img.size}_{active_gemini_key[:8]}"
                     img_bytes = uploaded_img.getvalue()
 
-                    if st.session_state.get("last_ocr_file_sig") != file_sig:
-                        with st.spinner("🔍 캡쳐화면에서 종목·평단가·수량을 추출하는 중..."):
-                            parsed_df = parse_balance_screenshot(img_bytes)
-                            st.session_state["ocr_draft_df"] = parsed_df
-                            st.session_state["last_ocr_file_sig"] = file_sig
-                            st.session_state["last_ocr_count"] = len(parsed_df)
+                    col_re1, col_re2 = st.columns([3, 1])
+                    with col_re2:
+                        rescan_clicked = st.button("🔄 다시 추출", use_container_width=True)
 
-                    if not HAS_ANY_OCR:
-                        detail_err = " | ".join(OCR_IMPORT_ERRORS) if OCR_IMPORT_ERRORS else "OCR 라이브러리 미설치"
-                        st.warning(
-                            "⚠️ 서버에 OCR 패키지가 아직 반영되지 않았습니다. "
-                            "GitHub 최상위 폴더에 `packages.txt`와 `requirements.txt`를 추가한 뒤 **Reboot app**을 실행해 주세요.\n\n"
-                            f"*(상세 로그: `{detail_err}`)*"
-                        )
-                    else:
-                        ext_cnt = st.session_state.get("last_ocr_count", 0)
-                        if ext_cnt > 0:
-                            st.success(
-                                f"✅ 스캔 성공! 이미지에서 총 **{ext_cnt}개**의 보유 종목(평단가 및 수량)을 자동으로 추출했습니다."
-                            )
+                    if active_gemini_key and (st.session_state.get("last_gemini_file_sig") != file_sig or rescan_clicked):
+                        with st.spinner("✨ Gemini AI가 계좌잔고 이미지에서 종목·평단가·수량을 정밀 추출하는 중..."):
+                            parsed_df, err_msg = extract_holdings_with_gemini(img_bytes, active_gemini_key)
+                            st.session_state["ocr_draft_df"] = parsed_df
+                            st.session_state["last_gemini_file_sig"] = file_sig
+                            st.session_state["last_gemini_count"] = len(parsed_df)
+                            st.session_state["last_gemini_error"] = err_msg
+
+                    with col_re1:
+                        if not active_gemini_key:
+                            st.warning("⚠️ 상단에 Gemini API Key를 먼저 입력해 주세요.")
+                        elif st.session_state.get("last_gemini_error"):
+                            st.error(f"❌ {st.session_state['last_gemini_error']}")
                         else:
-                            st.warning(
-                                "⚠️ 이미지에서 종목명이나 평단가를 자동으로 찾지 못했습니다. "
-                                "아래 2단계 표에서 **'➕ 종목 추가'**로 직접 입력해 주세요."
-                            )
+                            ext_cnt = st.session_state.get("last_gemini_count", 0)
+                            if ext_cnt > 0:
+                                st.success(
+                                    f"✅ Gemini 스캔 성공! 이미지에서 총 **{ext_cnt}개**의 보유 종목(평단가 및 수량)을 정확히 추출했습니다."
+                                )
+                            else:
+                                st.warning(
+                                    "⚠️ 이미지에서 보유 종목을 찾지 못했습니다. 잔고 내역이 보이는 캡쳐로 다시 올리거나 아래 표에서 직접 추가해 주세요."
+                                )
 
                     with st.expander("🖼️ 업로드한 캡쳐 이미지 미리보기", expanded=False):
                         st.image(img_bytes, width=260)
@@ -1506,7 +1482,7 @@ def run_streamlit_app():
             # ==================================================================
             with st.container(border=True):
                 st.markdown("#### 🔍 2단계: 추출 결과 확인 및 수정")
-                st.caption("💡 인식된 정보가 정확한지 확인하시고, 오차가 있거나 누락된 수치는 표에서 직접 클릭하여 수정하세요.")
+                st.caption("💡 Gemini가 추출한 정보가 정확한지 확인하시고, 수정할 항목이 있으면 표에서 직접 클릭하여 고치세요.")
 
                 edited_df = st.data_editor(
                     st.session_state["ocr_draft_df"],
