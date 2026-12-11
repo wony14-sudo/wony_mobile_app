@@ -482,7 +482,7 @@ def get_gemini_api_key() -> str:
 
 def extract_holdings_with_gemini(image_bytes: bytes, api_key: str) -> tuple[pd.DataFrame, str]:
     """
-    Gemini Vision API(gemini-2.5-flash)를 호출하여 계좌잔고 캡쳐화면에서
+    Gemini Vision API(gemini-3.8-flash / gemini-flash-latest)를 호출하여 계좌잔고 캡쳐화면에서
     보유 종목(계좌구분, 종목코드, 종목명, 진입 평단가, 보유 수량)을 JSON 구조화 출력으로 정밀 추출
     """
     columns = ["선택", "계좌 구분", "종목코드", "종목명", "진입 평단가 (원)", "보유 수량", "손절가 (-8%)"]
