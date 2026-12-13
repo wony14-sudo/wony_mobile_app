@@ -26,10 +26,10 @@ KST = timezone(timedelta(hours=9))
 # 0. Streamlit 모바일 웹앱 기본 설정 및 기본 인증 정보
 # ==============================================================================
 DEFAULT_TELEGRAM_BOT_TOKEN = "9083402426:AAHbzftS7ZvRE8_oV3aeTp0Fh0466M1pDJ4"
-DEFAULT_TELEGRAM_CHAT_ID = "560069996"
-DEFAULT_GEMINI_API_KEY = ""
-DEFAULT_GITHUB_GIST_TOKEN = ""
-DEFAULT_GITHUB_GIST_ID = ""
+DEFAULT_TELEGRAM_CHAT_ID = "560069996_ID"
+DEFAULT_GEMINI_API_KEY = "AQ.Ab8RN6IyayWRyzoc-zhyipk60nmwxTmNEacLl-xeQWcd2aJ_Sg"
+DEFAULT_GITHUB_GIST_TOKEN = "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"
+DEFAULT_GITHUB_GIST_ID = "caa13a4c91e7616ced5690d8cbe409d7"
 
 if "STREAMLIT_SERVER_PORT" in os.environ or os.getenv("RUN_CLI") != "1":
     try:
