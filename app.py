@@ -27,7 +27,7 @@ KST = timezone(timedelta(hours=9))
 # ==============================================================================
 DEFAULT_TELEGRAM_BOT_TOKEN = "9083402426:AAHbzftS7ZvRE8_oV3aeTp0Fh0466M1pDJ4"
 DEFAULT_TELEGRAM_CHAT_ID = "560069996"
-DEFAULT_GEMINI_API_KEY = "AQ.Ab8RN6Jdw_x0avYG5XzgHO6ZLIQRhlgFeaubdXECEcNOD7XoZA"
+DEFAULT_GEMINI_API_KEY = ""
 DEFAULT_GITHUB_GIST_TOKEN = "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"
 DEFAULT_GITHUB_GIST_ID = "caa13a4c91e7616ced5690d8cbe409d7"
 
