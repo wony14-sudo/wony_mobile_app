@@ -13,7 +13,7 @@ import FinanceDataReader as fdr
 import numpy as np
 import pandas as pd
 import requests
-import streamlit as st
+import streamlit as stextract_holdings_with_gemini
 from bs4 import BeautifulSoup
 from PIL import Image
 
@@ -26,8 +26,8 @@ KST = timezone(timedelta(hours=9))
 # 0. Streamlit 모바일 웹앱 기본 설정 및 기본 인증 정보
 # ==============================================================================
 DEFAULT_TELEGRAM_BOT_TOKEN = "9083402426:AAHbzftS7ZvRE8_oV3aeTp0Fh0466M1pDJ4"
-DEFAULT_TELEGRAM_CHAT_ID = "560069996_ID"
-DEFAULT_GEMINI_API_KEY = "AQ.Ab8RN6IyayWRyzoc-zhyipk60nmwxTmNEacLl-xeQWcd2aJ_Sg"
+DEFAULT_TELEGRAM_CHAT_ID = "560069996"
+DEFAULT_GEMINI_API_KEY = "AQ.Ab8RN6LDbH-QZVLRa5iX8m0cyCPw_thC9K-cZsfjvAzPsenFDA"
 DEFAULT_GITHUB_GIST_TOKEN = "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"
 DEFAULT_GITHUB_GIST_ID = "caa13a4c91e7616ced5690d8cbe409d7"
 
@@ -691,13 +691,13 @@ def extract_holdings_with_gemini(image_bytes: bytes, api_key: str) -> tuple[pd.D
         },
     }
 
-    last_err = ""
+last_err = ""
     raw_items = None
     attempts = [
-        ("gemini-3.8-flash", True),
-        ("gemini-3.8-flash", False),
+        ("gemini-2.5-flash", True),
+        ("gemini-2.0-flash", False),
+        ("gemini-2.5-flash-lite", True),
         ("gemini-flash-latest", True),
-        ("gemini-flash-latest", False),
     ]
 
     for model_name, disable_thinking in attempts:
@@ -722,9 +722,13 @@ def extract_holdings_with_gemini(image_bytes: bytes, api_key: str) -> tuple[pd.D
             "generationConfig": gen_cfg,
         }
 
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        }
         try:
-            resp = requests.post(url, json=payload, timeout=(10, 90))
+            resp = requests.post(url, headers=headers, json=payload, timeout=(10, 25))
             if resp.status_code != 200:
                 try:
                     err_msg = resp.json().get("error", {}).get("message", resp.text[:200])
@@ -743,6 +747,10 @@ def extract_holdings_with_gemini(image_bytes: bytes, api_key: str) -> tuple[pd.D
             text_out = re.sub(r"^```(?:json)?\s*|\s*```$", "", text_out).strip()
             parsed = json.loads(text_out)
             if isinstance(parsed, list):
+                raw_items = parsed
+                break
+        except Exception as e:
+            last_err = f"Gemini 호출 예외 ({model_name}): {e}"
                 raw_items = parsed
                 break
         except Exception as e:
