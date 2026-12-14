@@ -620,16 +620,29 @@ def get_symbol_lookup_catalog() -> dict:
 # ==============================================================================
 # 4. Gemini Vision API 기반 계좌잔고 캡쳐 자동 추출 엔진
 # ==============================================================================
+OLD_INVALID_GEMINI_KEYS = {
+    "AQ.Ab8RN6IyayWRyzoc-zhyipk60nmwxTmNEacLl-xeQWcd2aJ_Sg",
+}
+
+
 def get_gemini_api_key() -> str:
     """세션 입력값 -> 환경변수 -> st.secrets -> 기본값 순으로 Gemini API Key 조회"""
     key = st.session_state.get("ui_gemini_api_key", "").strip()
+    if key in OLD_INVALID_GEMINI_KEYS:
+        key = ""
     if not key:
-        key = os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GOOGLE_API_KEY", "").strip()
+        env_key = os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GOOGLE_API_KEY", "").strip()
+        if env_key and env_key not in OLD_INVALID_GEMINI_KEYS:
+            key = env_key
     try:
         if not key and "GEMINI_API_KEY" in st.secrets:
-            key = str(st.secrets["GEMINI_API_KEY"]).strip()
+            sec_key = str(st.secrets["GEMINI_API_KEY"]).strip()
+            if sec_key and sec_key not in OLD_INVALID_GEMINI_KEYS:
+                key = sec_key
         if not key and "GOOGLE_API_KEY" in st.secrets:
-            key = str(st.secrets["GOOGLE_API_KEY"]).strip()
+            sec_key = str(st.secrets["GOOGLE_API_KEY"]).strip()
+            if sec_key and sec_key not in OLD_INVALID_GEMINI_KEYS:
+                key = sec_key
     except Exception:
         pass
     if not key:
@@ -639,8 +652,8 @@ def get_gemini_api_key() -> str:
 
 def extract_holdings_with_gemini(image_bytes: bytes, api_key: str) -> tuple[pd.DataFrame, str]:
     """
-    Gemini Vision API(gemini-2.5-flash / gemini-2.0-flash)를 호출하여 계좌잔고 캡쳐화면에서
-    보유 종목(계좌구분, 종목코드, 종목명, 진입 평단가, 보유 수량)을 고속 JSON 구조화 출력으로 정밀 추출
+    Gemini Vision API(Vertex AI Express 'AQ.' 키 및 Google AI Studio 'AIzaSy' 키 겸용)를 호출하여
+    계좌잔고 캡쳐화면에서 보유 종목(계좌구분, 종목코드, 종목명, 진입 평단가, 보유 수량)을 JSON으로 추출
     """
     columns = ["선택", "계좌 구분", "종목코드", "종목명", "진입 평단가 (원)", "보유 수량", "손절가 (-8%)"]
     if not api_key:
@@ -695,9 +708,9 @@ def extract_holdings_with_gemini(image_bytes: bytes, api_key: str) -> tuple[pd.D
     raw_items = None
     attempts = [
         ("gemini-2.5-flash", True),
+        ("gemini-2.5-flash", False),
         ("gemini-2.0-flash", False),
         ("gemini-2.5-flash-lite", True),
-        ("gemini-flash-latest", True),
     ]
 
     for model_name, disable_thinking in attempts:
@@ -708,25 +721,31 @@ def extract_holdings_with_gemini(image_bytes: bytes, api_key: str) -> tuple[pd.D
         payload = {
             "contents": [
                 {
+                    "role": "user",
                     "parts": [
                         {"text": prompt},
                         {
-                            "inline_data": {
-                                "mime_type": "image/jpeg",
+                            "inlineData": {
+                                "mimeType": "image/jpeg",
                                 "data": b64_image,
                             }
                         },
-                    ]
+                    ],
                 }
             ],
             "generationConfig": gen_cfg,
         }
 
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-        headers = {
-            "Content-Type": "application/json",
-            "x-goog-api-key": api_key,
-        }
+        if api_key.startswith("AQ."):
+            url = f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model_name}:generateContent?key={api_key}"
+            headers = {"Content-Type": "application/json"}
+        else:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+            headers = {
+                "Content-Type": "application/json",
+                "x-goog-api-key": api_key,
+            }
+
         try:
             resp = requests.post(url, headers=headers, json=payload, timeout=(10, 25))
             if resp.status_code != 200:
@@ -1584,7 +1603,7 @@ def run_streamlit_app():
     st.session_state.setdefault("ui_tg_chat_id", DEFAULT_TELEGRAM_CHAT_ID)
     st.session_state.setdefault("ui_gist_token", DEFAULT_GITHUB_GIST_TOKEN)
     st.session_state.setdefault("ui_gist_id", DEFAULT_GITHUB_GIST_ID)
-    if "ui_gemini_api_key" not in st.session_state:
+    if "ui_gemini_api_key" not in st.session_state or st.session_state["ui_gemini_api_key"].strip() in OLD_INVALID_GEMINI_KEYS:
         st.session_state["ui_gemini_api_key"] = get_gemini_api_key()
 
     draft_cols = ["선택", "계좌 구분", "종목코드", "종목명", "진입 평단가 (원)", "보유 수량", "손절가 (-8%)"]
@@ -1885,7 +1904,7 @@ def run_streamlit_app():
 
                 if uploaded_img is not None:
                     active_gemini_key = get_gemini_api_key()
-                    file_sig = f"{uploaded_img.name}_{uploaded_img.size}_{active_gemini_key[:8]}"
+                    file_sig = f"{uploaded_img.name}_{uploaded_img.size}_{active_gemini_key[:12]}"
                     img_bytes = uploaded_img.getvalue()
 
                     col_re1, col_re2 = st.columns([3, 1])
