@@ -13,7 +13,7 @@ import FinanceDataReader as fdr
 import numpy as np
 import pandas as pd
 import requests
-import streamlit as stextract_holdings_with_gemini
+import streamlit as st
 from bs4 import BeautifulSoup
 from PIL import Image
 
@@ -639,7 +639,7 @@ def get_gemini_api_key() -> str:
 
 def extract_holdings_with_gemini(image_bytes: bytes, api_key: str) -> tuple[pd.DataFrame, str]:
     """
-    Gemini Vision API(gemini-3.8-flash / gemini-flash-latest)를 호출하여 계좌잔고 캡쳐화면에서
+    Gemini Vision API(gemini-2.5-flash / gemini-2.0-flash)를 호출하여 계좌잔고 캡쳐화면에서
     보유 종목(계좌구분, 종목코드, 종목명, 진입 평단가, 보유 수량)을 고속 JSON 구조화 출력으로 정밀 추출
     """
     columns = ["선택", "계좌 구분", "종목코드", "종목명", "진입 평단가 (원)", "보유 수량", "손절가 (-8%)"]
@@ -691,7 +691,7 @@ def extract_holdings_with_gemini(image_bytes: bytes, api_key: str) -> tuple[pd.D
         },
     }
 
-last_err = ""
+    last_err = ""
     raw_items = None
     attempts = [
         ("gemini-2.5-flash", True),
@@ -751,10 +751,6 @@ last_err = ""
                 break
         except Exception as e:
             last_err = f"Gemini 호출 예외 ({model_name}): {e}"
-                raw_items = parsed
-                break
-        except Exception as e:
-            last_err = f"Gemini 호출 예외: {e}"
 
     if raw_items is None:
         return pd.DataFrame(columns=columns), last_err or "Gemini 추출 실패"
@@ -1604,7 +1600,7 @@ def run_streamlit_app():
             "Gemini API Key (계좌잔고 캡쳐 AI 추출용)",
             type="password",
             key="ui_gemini_api_key",
-            placeholder="AIzaSy... (Google AI Studio에서 발급)",
+            placeholder="AQ.Ab8RN6... (Google AI Studio에서 발급)",
         )
         st.divider()
         tg_t_in = st.text_input("Telegram Bot Token", type="password", key="ui_tg_token")
@@ -1874,7 +1870,7 @@ def run_streamlit_app():
                     entered_key = st.text_input(
                         "Gemini API Key 입력",
                         type="password",
-                        placeholder="AIzaSy...",
+                        placeholder="AQ.Ab8RN6...",
                         key="inline_gemini_key_input",
                     )
                     if entered_key.strip():
