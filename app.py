@@ -27,7 +27,7 @@ KST = timezone(timedelta(hours=9))
 # ==============================================================================
 DEFAULT_TELEGRAM_BOT_TOKEN = "9083402426:AAHbzftS7ZvRE8_oV3aeTp0Fh0466M1pDJ4"
 DEFAULT_TELEGRAM_CHAT_ID = "560069996"
-DEFAULT_GEMINI_API_KEY = ""
+DEFAULT_GEMINI_API_KEY = "AQ.Ab8RN6Jdw_x0avYG5XzgHO6ZLIQRhlgFeaubdXECEcNOD7XoZA"
 DEFAULT_GITHUB_GIST_TOKEN = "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"
 DEFAULT_GITHUB_GIST_ID = "caa13a4c91e7616ced5690d8cbe409d7"
 
@@ -623,17 +623,26 @@ def get_symbol_lookup_catalog() -> dict:
 def get_gemini_api_key() -> str:
     """
     Google AI Studio에서 발급한 최신 Gemini API Key 조회
-    (구 Secrets 잔여 키로 인한 401 방지: UI에서 직접 새 키를 입력한 경우에만 덮어씀)
+    (UI 직접 입력값 -> 코드 기본값 -> Streamlit Secrets -> 환경변수 순)
     """
     ui_key = st.session_state.get("ui_gemini_api_key", "").strip()
     if ui_key and ui_key.startswith(("AQ.", "AIza")):
         return ui_key
-    return DEFAULT_GEMINI_API_KEY.strip()
+    if DEFAULT_GEMINI_API_KEY and DEFAULT_GEMINI_API_KEY.strip():
+        return DEFAULT_GEMINI_API_KEY.strip()
+    try:
+        if "GEMINI_API_KEY" in st.secrets:
+            sec_key = str(st.secrets["GEMINI_API_KEY"]).strip()
+            if sec_key:
+                return sec_key
+    except Exception:
+        pass
+    return os.getenv("GEMINI_API_KEY", "").strip()
 
 
 def extract_holdings_with_gemini(image_bytes: bytes, api_key: str) -> tuple[pd.DataFrame, str]:
     """
-    Google AI Studio Gemini Vision API(generativelanguage.googleapis.com)를 호출하여
+    Google AI Studio Gemini Vision API(gemini-3.5-flash-lite)를 호출하여
     계좌잔고 캡쳐화면에서 보유 종목(계좌구분, 종목코드, 종목명, 진입 평단가, 보유 수량)을 JSON으로 고속 추출
     """
     columns = ["선택", "계좌 구분", "종목코드", "종목명", "진입 평단가 (원)", "보유 수량", "손절가 (-8%)"]
@@ -653,6 +662,7 @@ def extract_holdings_with_gemini(image_bytes: bytes, api_key: str) -> tuple[pd.D
 
     prompt = """
 한국 증권사(삼성증권 mPOP, 키움, 미래에셋, 한국투자, NH나무, 토스증권 등) 및 업비트(Upbit) 계좌잔고 캡쳐 이미지에서 보유 종목을 추출해 JSON 배열로 반환하세요.
+각 원소는 {"account": "일반계좌|연금계좌|업비트계좌", "code": "종목코드", "name": "종목명", "entry_price": 평단가숫자, "quantity": 수량숫자} 형식이어야 합니다.
 
 [추출 규칙]
 1. name: 화면에 표시된 종목명 또는 코인명 (예: "삼성전자", "SK하이닉스", "TIGER 미국S&P500", "비트코인")
@@ -684,21 +694,19 @@ def extract_holdings_with_gemini(image_bytes: bytes, api_key: str) -> tuple[pd.D
     last_err = ""
     raw_items = None
     attempts = [
-        ("gemini-2.5-flash", True, True),
-        ("gemini-2.0-flash", False, True),
-        ("gemini-2.5-flash-lite", True, True),
-        ("gemini-2.5-flash", True, False),
+        ("gemini-3.5-flash-lite", True),
+        ("gemini-3.5-flash-lite", False),
+        ("gemini-flash-latest", True),
+        ("gemini-3-flash-preview", True),
     ]
 
-    for model_name, disable_thinking, use_schema in attempts:
+    for model_name, use_schema in attempts:
         gen_cfg = {
             "temperature": 0.0,
             "responseMimeType": "application/json",
         }
         if use_schema:
             gen_cfg["responseSchema"] = schema_obj
-        if disable_thinking:
-            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
 
         payload = {
             "contents": [
@@ -1570,7 +1578,8 @@ def run_streamlit_app():
     st.session_state.setdefault("ui_tg_chat_id", DEFAULT_TELEGRAM_CHAT_ID)
     st.session_state.setdefault("ui_gist_token", DEFAULT_GITHUB_GIST_TOKEN)
     st.session_state.setdefault("ui_gist_id", DEFAULT_GITHUB_GIST_ID)
-    st.session_state.setdefault("ui_gemini_api_key", DEFAULT_GEMINI_API_KEY)
+    if not st.session_state.get("ui_gemini_api_key", "").strip():
+        st.session_state["ui_gemini_api_key"] = get_gemini_api_key()
 
     draft_cols = ["선택", "계좌 구분", "종목코드", "종목명", "진입 평단가 (원)", "보유 수량", "손절가 (-8%)"]
     if "ocr_draft_df" not in st.session_state:
@@ -1846,7 +1855,8 @@ def run_streamlit_app():
                 st.markdown("#### 📸 1단계: 계좌잔고 캡쳐화면 Gemini AI 자동 스캔")
 
                 active_gemini_key = get_gemini_api_key()
-                st.caption(f"🔑 적용 중인 Gemini API Key: `{active_gemini_key[:14]}...` (Google AI Studio 연동)")
+                key_preview = f"{active_gemini_key[:14]}..." if active_gemini_key else "미입력"
+                st.caption(f"🔑 적용 중인 Gemini API Key: `{key_preview}` (Google AI Studio 연동)")
 
                 uploaded_img = st.file_uploader(
                     "계좌잔고 캡쳐화면 업로드 (.png, .jpg, .jpeg, .webp)",
@@ -1856,7 +1866,7 @@ def run_streamlit_app():
 
                 if uploaded_img is not None:
                     active_gemini_key = get_gemini_api_key()
-                    file_sig = f"{uploaded_img.name}_{uploaded_img.size}_{active_gemini_key[:14]}"
+                    file_sig = f"{uploaded_img.name}_{uploaded_img.size}_{active_gemini_key[:14]}_v35"
                     img_bytes = uploaded_img.getvalue()
 
                     col_re1, col_re2 = st.columns([3, 1])
