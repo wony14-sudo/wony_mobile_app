@@ -60,7 +60,7 @@ CRYPTO_BUY_CONFIRM_END_HM = 858        # 업비트 일봉 초기화 직전 마�
 CRYPTO_ALWAYS_OPEN = True              # 업비트 보유종목 리스크 감시 24시간 상시 가동
 WARMUP_DAYS = 450                      # 장기 지표 및 신고가 안정화 기간
 MAX_WORKERS = 8                        # Naver/KRX IP 차단 방지용 안전 병렬 스레드 수
-DEFAULT_TOP_N_PER_ACCOUNT = 3          # 실전 수동 주문 피로도 완화를 위한 기본 3종목 분할
+DEFAULT_TOP_N_PER_ACCOUNT = 5          # 실전 수동 주문 피로도 완화를 위한 기본 3종목 분할
 
 # 계좌별 유니버스 시가총액/순자산 기준
 MIN_MARCAP_STOCK = 300_000_000_000     # 일반계좌(KOSPI/KOSDAQ): 시가총액 3,000억 원 이상
@@ -84,6 +84,18 @@ SLIPPAGE_RATE = 0.001                  # 예상 슬리피지 (0.1%)
 LIMIT_ORDER_BUFFER_PCT = 0.015         # 실전 지정가 주문 권장 상한 (+1.5%)
 MAX_CHASE_GAP_PCT = 0.025              # 익일 시가 추격 매수 절대 상한 (+2.5%)
 
+# [주식 주도주 조건] 1D_SWING의 일반계좌 주식에만 적용 (백테스트 검증 전 후보 조건)
+USE_STOCK_LEADER_FILTER = True         # False면 기존 조건으로 되돌림
+LEADER_MA_BARS = 120                   # 종가 > 120일선
+LEADER_HIGH_BARS = 252                 # 252일 고가의
+LEADER_HIGH_RATIO = 0.90               # 90% 이상
+LEADER_RS_BARS = 120                   # 120일 수익률이
+LEADER_RS_PCT = 0.90                   # 대상 주식 중 상위 10%
+LEADER_INDEX_MA = 60                   # 지수가 20일선과 60일선 모두 위
+
+# [백테스트 방식] 1D_SWING: 완성된 일봉으로 판정 → 다음 거래일 시가 매매, -8% 손절만 즉시
+BACKTEST_MODE = True
+
 # 백테스팅 검증 주기별 파라미터 프리셋
 CYCLE_PRESETS = {
     "1D_SWING": {
@@ -91,6 +103,7 @@ CYCLE_PRESETS = {
         "desc": "매일 종가임박 판정 / 20일선·60일신고가 / +15% 후 5일저가 트레일링",
         "bar_unit": "일",
         "resample_rule": None,
+        "leader_filter": True,
         "index_ma_bars": 20,
         "stock_ma_bars": 20,
         "high_lookback_bars": 60,
@@ -484,8 +497,19 @@ def fetch_naver_marcap(min_marcap_won: int) -> pd.DataFrame:
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_general_account_stocks(min_marcap: int) -> pd.DataFrame:
+    """일반계좌 대상에서 네이버 시총 목록에 섞인 ETF·ETN 제외"""
+    df = _load_general_account_raw(min_marcap)
+    if df.empty:
+        return df
+    etfs = load_pension_account_etfs(0, exclude_lev_inv=False)
+    etf_codes = set(etfs["Code"]) if not etfs.empty else set()
+    keep = ~df["Code"].isin(etf_codes) & ~df["Name"].str.upper().str.contains("ETN")
+    return df[keep].reset_index(drop=True)
+
+
+def _load_general_account_raw(min_marcap: int) -> pd.DataFrame:
     """[일반계좌 매매 대상] KOSPI 및 KOSDAQ 종목"""
-    fast_df = fetch_fast_krx_stocks(min_marcap, max_pages_per_mkt=12 if min_marcap == 0 else 6)
+    fast_df = fetch_fast_krx_stocks(min_marcap, max_pages_per_mkt=30 if min_marcap == 0 else 15)
     if not fast_df.empty:
         return fast_df
 
@@ -928,7 +952,7 @@ def fetch_upbit_daily(market_code: str, start_date: str, end_date: str) -> pd.Da
     return df.loc[start_date:end_date]
 
 
-def fetch_market_bull_status(end_date: str, cfg: dict, crypto_only: bool = False) -> dict:
+def fetch_market_bull_status(end_date: str, cfg: dict, crypto_only: bool = False, live: bool = False) -> dict:
     """선택된 매매주기(cfg) 기준 시장별 지수 이평선 마켓 타이밍 필터 점검"""
     if not USE_MARKET_FILTER:
         return {"KOSPI": True, "KOSDAQ": True, "ETF": True, "CRYPTO": True}
@@ -956,14 +980,26 @@ def fetch_market_bull_status(end_date: str, cfg: dict, crypto_only: bool = False
                 try:
                     daily = fdr.DataReader(sym, fetch_start, end_date)
                     if daily is not None and not daily.empty:
-                        status[mkt] = _check_bull(daily)
+                        status[mkt] = _check_bull(completed_bars(daily, "KOSPI", get_kst_now()) if bt_active(cfg) and not live else daily)
                         break
                 except Exception:
                     continue
-        status["ETF"] = status["KOSPI"]
+        status["ETF"] = status["KOSPI"]  # ETF는 기존대로 20일선만 적용
+
+        if USE_STOCK_LEADER_FILTER and cfg.get("leader_filter"):
+            for mkt, sym in [("KOSPI", "KS11"), ("KOSDAQ", "KQ11")]:
+                try:
+                    daily = fdr.DataReader(sym, fetch_start, end_date)
+                    if bt_active(cfg) and not live:
+                        daily = completed_bars(daily, "KOSPI", get_kst_now())
+                    close = daily["Close"].dropna()
+                    status[mkt] &= bool(close.iloc[-1] > close.rolling(LEADER_INDEX_MA).mean().iloc[-1])
+                except Exception:
+                    status[mkt] = False  # 지수 확인 실패 시 신규 매수 보류
 
     btc_daily = fetch_upbit_daily("KRW-BTC", fetch_start, end_date)
-    status["CRYPTO"] = _check_bull(btc_daily)
+    status["CRYPTO"] = _check_bull(completed_bars(btc_daily, "CRYPTO", get_kst_now())
+                                   if bt_active(cfg) and not btc_daily.empty else btc_daily)
 
     return status
 
@@ -971,6 +1007,20 @@ def fetch_market_bull_status(end_date: str, cfg: dict, crypto_only: bool = False
 # ==============================================================================
 # 6. 단기/주기별 복합 검색식 판정 및 실전 주문 가이드 산출
 # ==============================================================================
+def bt_active(cfg: dict) -> bool:
+    return BACKTEST_MODE and bool(cfg.get("leader_filter"))
+
+
+def completed_bars(daily: pd.DataFrame, market: str, now: datetime) -> pd.DataFrame:
+    """확정된 일봉만 남김 (주식·ETF는 15:40 이후 당일 확정, 코인은 다음날 09:00 확정)"""
+    days = daily.index.date
+    if market == "CRYPTO":
+        return daily[days < (now - timedelta(hours=9)).date()]
+    if now.hour * 100 + now.minute >= 1540:
+        return daily[days <= now.date()]
+    return daily[days < now.date()]
+
+
 def evaluate_composite_screener(daily_df: pd.DataFrame, market: str, cfg: dict) -> dict | None:
     """선택된 주기(cfg)의 복합 검색식 조건(PSAR+이평선+신고가+수급+RSI) 실시간 판정"""
     if daily_df is None or daily_df.empty:
@@ -1055,6 +1105,14 @@ def evaluate_composite_screener(daily_df: pd.DataFrame, market: str, cfg: dict) 
     prev_low = float(row["Prev_Low"]) if pd.notna(row["Prev_Low"]) else np.nan
 
     is_buy = bool(row["Buy_Signal"])
+
+    # 주도주 조건 (상대강도 순위는 전체 스캔 후 판정)
+    ret_leader = np.nan
+    if USE_STOCK_LEADER_FILTER and cfg.get("leader_filter") and market in ("KOSPI", "KOSDAQ"):
+        ma_long = df["Close"].rolling(LEADER_MA_BARS).mean().iloc[-1]
+        high_long = df["High"].rolling(LEADER_HIGH_BARS, min_periods=120).max().iloc[-1]
+        ret_leader = df["Close"].pct_change(LEADER_RS_BARS).iloc[-1]
+        is_buy = bool(is_buy and close_px > ma_long and close_px >= high_long * LEADER_HIGH_RATIO)
     is_psar_sell = bool(row["Sell_Signal"])
 
     rec_entry_price = close_px * (1.0 + SLIPPAGE_RATE)
@@ -1094,6 +1152,7 @@ def evaluate_composite_screener(daily_df: pd.DataFrame, market: str, cfg: dict) 
         "pct_high": round(pct_high, 1),
         "mom_pct": round(mom_pct, 2),
         "is_buy": is_buy,
+        "ret_leader": float(ret_leader),
         "is_psar_sell": is_psar_sell,
         "buy_reason": buy_reason,
         "rec_entry_price": rec_entry_price,
@@ -1118,9 +1177,25 @@ def _worker_scan_ticker(task: tuple):
                     continue
                 return None
 
-            res = evaluate_composite_screener(daily, market, cfg)
+            bars = completed_bars(daily, market, get_kst_now()) if bt_active(cfg) else daily
+            res = evaluate_composite_screener(bars, market, cfg)
             if res is None:
                 return None
+
+            if bt_active(cfg):
+                live = daily.dropna(subset=["Close"]).iloc[-1]
+                res.update(live_date=live.name.strftime("%Y-%m-%d"), live_low=float(live["Low"]),
+                           live_close=float(live["Close"]), bars=bars[["High", "Low", "Close"]].tail(260))
+                res["limit_rec_price"] = res["max_limit_price"] = res["close"] * (1 + MAX_CHASE_GAP_PCT)
+                now = get_kst_now()
+                if (market != "CRYPTO" and is_buy_confirm_window(now, market)
+                        and res["live_date"] == now.strftime("%Y-%m-%d")):
+                    pre = evaluate_composite_screener(daily, market, cfg)
+                    if pre is not None:
+                        pre.update(code=code, name=name, market=market, account=account, preview=True,
+                                   limit_rec_price=pre["close"] * (1 + MAX_CHASE_GAP_PCT),
+                                   max_limit_price=pre["close"] * (1 + MAX_CHASE_GAP_PCT))
+                        res["preview"] = pre
 
             res["code"] = code
             res["name"] = name
@@ -1392,6 +1467,140 @@ def evaluate_holdings_sell_signals(
     return sell_alerts, keep_list
 
 
+def evaluate_holdings_backtest(holdings, scanned_map, fetch_start, end_date, cfg):
+    """백테스트와 같은 청산 규칙: -8% 손절(즉시) → 트레일링 익절 → PSAR 이탈(다음 시가)"""
+    sells, keeps = [], []
+    for h in holdings:
+        account = h["account"]
+        market = h.get("market", "CRYPTO" if account == "업비트계좌" else ("ETF" if account == "연금계좌" else "KOSPI"))
+        entry = float(h["entry_price"])
+        entry_date = str(h.get("entry_date", ""))
+        info = scanned_map.get(h["code"]) or _worker_scan_ticker(
+            (h["code"], h["name"], market, account, fetch_start, end_date, cfg))
+        if info is None or entry <= 0:
+            keeps.append(dict(account=account, market=market, code=h["code"], name=h["name"], entry_price=entry,
+                              stop_loss_price=entry * 0.92, current_price=np.nan, rec_exit_price=np.nan,
+                              return_pct=0.0, psar=np.nan, quantity=h.get("quantity", 0), sell_type="",
+                              sell_reason="", missing=True))
+            continue
+
+        stop = entry * (1 + cfg["hard_stop_pct"])
+        px = info["live_close"]
+        bars = info["bars"]
+        since = bars[bars.index.strftime("%Y-%m-%d") >= entry_date]
+        peak = max(entry, float(since["High"].max())) if len(since) else entry
+        h["peak_price"] = peak
+        armed = peak / entry - 1 >= cfg["trailing_trigger_pct"]
+        sell_type = reason = ""
+
+        if info["live_date"] >= entry_date and info["live_low"] <= stop:
+            sell_type = "STOP"
+            reason = f"[손절] 저가가 손절가 {format_price(stop, market)} 이하 → 지금 매도"
+        elif len(since) and float(since["Low"].min()) <= stop:
+            sell_type = "STOP"
+            reason = f"[손절 누락] 매수 후 손절가 {format_price(stop, market)} 이탈 이력 → 즉시 매도 점검"
+        elif len(since):
+            if armed and info["close"] < info["prev_low"]:
+                sell_type = "TRAILING"
+                reason = (f"[익절] 최고 {peak / entry - 1:+.1%} 후 종가가 직전 {cfg['trailing_low_bars']}일 "
+                          f"저가 {format_price(info['prev_low'], market)} 이탈 → 다음 시가 매도")
+            elif info["is_psar_sell"] or info["close"] < info["psar"]:
+                sell_type = "PSAR"
+                reason = f"[PSAR 이탈] 종가 {format_price(info['close'], market)} → 다음 시가 매도"
+
+        rec = dict(account=account, market=market, code=h["code"], name=h["name"], entry_price=entry,
+                   stop_loss_price=stop, current_price=px, rec_exit_price=px * (1 - SLIPPAGE_RATE),
+                   return_pct=round((px / entry - 1) * 100, 2), psar=info["psar"],
+                   quantity=h.get("quantity", 0), sell_type=sell_type, sell_reason=reason,
+                   day_date=info["day_date"], live_date=info["live_date"], entry_date=entry_date,
+                   armed=armed and not sell_type, missing=False,
+                   trail_px=float(bars["Low"].tail(cfg["trailing_low_bars"]).min()))
+        (sells if sell_type else keeps).append(rec)
+    return sells, keeps
+
+
+def select_backtest_buys(scanned_map, bull_status, holdings, sells, top_n, now):
+    """확정 일봉 매수 신호 → 모멘텀 순, 빈 자리만큼 선정"""
+    buys = {"일반계좌": [], "연금계좌": [], "업비트계좌": []}
+    wait = {"일반계좌": [], "연금계좌": [], "업비트계좌": []}
+    latest = {}
+    for r in scanned_map.values():
+        latest[r["market"]] = max(latest.get(r["market"], ""), r["day_date"])
+    krx_running = now.weekday() < 5 and 900 <= now.hour * 100 + now.minute < 1540
+    for acc in buys:
+        held = {h["code"] for h in holdings if h["account"] == acc}
+        slots = max(0, top_n - len(held) + sum(s["account"] == acc for s in sells))
+        found = [r for r in scanned_map.values()
+                 if r["account"] == acc and r["is_buy"] and r["code"] not in held
+                 and r["day_date"] == latest[r["market"]] and bull_status.get(r["market"], False)]
+        found = sorted(found, key=lambda r: r["mom_pct"], reverse=True)[:slots]
+        # 장중에는 당일 시가가 이미 지났으므로 주식·ETF 신규 매수 알림 보류
+        if krx_running and acc != "업비트계좌":
+            buys[acc] = [r for r in found if r.get("preview")]
+            wait[acc] = [r for r in found if not r.get("preview")]
+        else:
+            buys[acc] = found
+    return buys, wait
+
+
+def dispatch_backtest_alerts(result: dict, allow_duplicate: bool = False) -> tuple[bool, str]:
+    today = result["today_str"]
+    log = load_json_file(SENT_LOG_FILE, {}).get("bt", {})
+    oldest = (get_kst_now() - timedelta(days=30)).strftime("%Y-%m-%d")
+    log = {k: v for k, v in log.items() if v >= oldest}
+    lines, keys = [], []
+
+    def add(key, text):
+        if allow_duplicate or key not in log:
+            keys.append(key)
+            lines.append(text)
+
+    for x in result["sell_alerts"]:
+        if x["sell_type"] == "STOP":
+            if x["market"] != "CRYPTO" and x["live_date"] != today:
+                continue
+            key = f"STOP|{x['account']}|{x['code']}|{today}"
+        else:
+            key = f"{x['sell_type']}|{x['account']}|{x['code']}|{x['day_date']}"
+        add(key, f"🔴 매도 [{x['account']}] {x['name']} ({x['code']})\n"
+                 f"  {x['sell_reason']}\n  평단 {format_price(x['entry_price'], x['market'])} | "
+                 f"현재 {format_price(x['current_price'], x['market'])} ({x['return_pct']:+.2f}%)")
+    for x in result["keep_list"]:
+        if x.get("missing"):
+            add(f"MISS|{x['code']}|{today}", f"⚠️ {x['name']}: 시세 조회 실패, 직접 확인하세요")
+        elif x.get("armed"):
+            add(f"ARM|{x['account']}|{x['code']}|{x['entry_date']}",
+                f"💰 익절 감시 시작 (아직 매도 아님) {x['name']} {x['return_pct']:+.2f}%\n"
+                f"  종가가 {format_price(x['trail_px'], x['market'])} 아래면 익절 신호 (기준가는 매일 변동)")
+    for acc, items in result["buy_recs"].items():
+        for r in items:
+            pre = r.get("preview", False)
+            head = ("🟡 14:50 매수 후보 (종가 확정 전)" if pre else
+                    "🟢 확정 매수 신호")
+            how = (f"오늘 종가 또는 다음 시가 매수 (현재 {format_price(r['close'], r['market'])})" if pre
+                   else "다음 시가 매수 (코인은 지금)")
+            add(f"{'PRE' if pre else 'BUY'}|{acc}|{r['code']}|{r['day_date']}",
+                f"{head} [{acc}] {r['name']} ({r['code']}) · {r['day_date']}\n"
+                f"  {how}, {format_price(r['max_limit_price'], r['market'])} 초과 시 포기\n"
+                f"  투자금: 계좌총액의 1/{result['top_n']} | 손절가: 체결가의 92%\n  {r['buy_reason']}")
+
+    # 14:50에 알린 후보가 종가 기준으로 조건을 벗어난 경우
+    for key in list(log):
+        parts = key.split("|")
+        if parts[0] == "PRE" and parts[-1] == today and result["close_confirmed"].get(parts[2]) is False:
+            add(f"GONE|{parts[2]}|{today}",
+                f"⚪ 신호 소멸 [{parts[1]}] {parts[2]}: 종가 기준 조건 미충족 (백테스트라면 매수하지 않음)")
+
+    if not lines:
+        return False, "새로 보낼 신호가 없습니다."
+    ok, msg = send_telegram_text(f"🚨 PSAR 알림 ({result['timestamp']} KST)\n\n" + "\n\n".join(lines))
+    if not ok:
+        return False, msg
+    log.update({k: today for k in keys})
+    save_json_file(SENT_LOG_FILE, {"bt": log})
+    return True, f"{len(keys)}건 텔레그램 발송 완료"
+
+
 # ==============================================================================
 # 8. 실시간 스캔 엔진 및 신규 포착 종목 텔레그램 리포트 발송
 # ==============================================================================
@@ -1405,6 +1614,7 @@ def execute_full_scan(
     is_manual_scan: bool = False,
     crypto_only: bool = False,
     progress_callback=None,
+    holdings_only: bool = False,
 ) -> dict:
     t0 = time.perf_counter()
     cfg = CYCLE_PRESETS.get(cycle_mode, CYCLE_PRESETS[DEFAULT_CYCLE_MODE])
@@ -1418,12 +1628,15 @@ def execute_full_scan(
     if not use_bull_filter:
         bull_status = {"KOSPI": True, "KOSDAQ": True, "ETF": True, "CRYPTO": True}
 
-    if crypto_only:
+    if holdings_only and bt_active(cfg):
+        universe_df = pd.DataFrame(columns=["Code", "Name", "Market", "Account"])
+        target_holdings = holdings
+    elif crypto_only:
         universe_df = load_upbit_account_cryptos()
         target_holdings = [h for h in holdings if h.get("account") == "업비트계좌"]
     else:
         df_stocks = load_general_account_stocks(MIN_MARCAP_STOCK)
-        df_etfs = load_pension_account_etfs(MIN_MARCAP_ETF)
+        df_etfs = load_pension_account_etfs(0 if bt_active(cfg) else MIN_MARCAP_ETF)
         df_cryptos = load_upbit_account_cryptos()
         universe_df = pd.concat([df_stocks, df_etfs, df_cryptos], ignore_index=True)
         target_holdings = holdings
@@ -1444,7 +1657,23 @@ def execute_full_scan(
             if progress_callback and (idx_done % 25 == 0 or idx_done == total_tasks):
                 progress_callback(min(1.0, idx_done / total_tasks))
 
-    scan_coverage_pct = round(len(scanned_map) / total_tasks * 100.0, 1)
+    scan_coverage_pct = round(len(scanned_map) / total_tasks * 100.0, 1) if tasks else 100.0
+
+    buy_map = {c: r.get("preview", r) for c, r in scanned_map.items()}
+    if bt_active(cfg) and use_bull_filter and any(r.get("preview") for r in buy_map.values()):
+        live_status = fetch_market_bull_status(query_end_str, cfg, live=True)
+        bull_status.update({k: live_status[k] for k in ("KOSPI", "KOSDAQ", "ETF")})
+
+    # 상대강도: 대상 주식 전체의 120일 수익률 순위 (상위 10%만 매수 인정)
+    if USE_STOCK_LEADER_FILTER and cfg.get("leader_filter"):
+        stocks = [r for r in buy_map.values() if r["market"] in ("KOSPI", "KOSDAQ")]
+        rank = pd.Series({r["code"]: r["ret_leader"] for r in stocks}, dtype=float).rank(pct=True)
+        for r in stocks:
+            pct = rank.get(r["code"], np.nan)
+            r["is_buy"] = bool(r["is_buy"] and pct >= LEADER_RS_PCT)
+            if r["is_buy"]:
+                r["buy_reason"] += (f" | {LEADER_RS_BARS}일 수익률 {r['ret_leader']:+.1%} "
+                                    f"(상위 {max(0.1, (1 - pct) * 100):.1f}%)")
 
     # 확정 매수 추천(buy_recs) vs 장중 미확정 예비 후보(prelim_recs) 분리
     buy_recs = {"일반계좌": [], "연금계좌": [], "업비트계좌": []}
@@ -1475,20 +1704,30 @@ def execute_full_scan(
         prelim_recs[acc].sort(key=lambda x: x["mom_pct"], reverse=True)
         prelim_recs[acc] = prelim_recs[acc][:top_n_per_account]
 
-    sell_alerts, keep_list = evaluate_holdings_sell_signals(
-        target_holdings,
-        scanned_map,
-        fetch_start_str,
-        query_end_str,
-        cfg,
-        intraday_hard_stop=intraday_hard_stop,
-    )
+    if bt_active(cfg):
+        sell_alerts, keep_list = evaluate_holdings_backtest(
+            target_holdings, scanned_map, fetch_start_str, query_end_str, cfg)
+        buy_recs, prelim_recs = select_backtest_buys(
+            buy_map, bull_status, holdings, sell_alerts, top_n_per_account, now_dt)
+    else:
+        sell_alerts, keep_list = evaluate_holdings_sell_signals(
+            target_holdings,
+            scanned_map,
+            fetch_start_str,
+            query_end_str,
+            cfg,
+            intraday_hard_stop=intraday_hard_stop,
+        )
 
     # 최고가 갱신분을 '전체' 보유목록으로 저장 (빈 목록으로는 덮어쓰지 않음)
     if holdings:
         save_json_file(HOLDINGS_FILE, holdings)
 
     return {
+        "backtest": bt_active(cfg),
+        "close_confirmed": {r["code"]: bool(r["is_buy"] and bull_status.get(r["market"], False))
+                            for r in buy_map.values()
+                            if r["day_date"] == today_str and not r.get("preview") and r["market"] != "CRYPTO"},
         "timestamp": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
         "today_str": today_str,
         "elapsed": round(time.perf_counter() - t0, 1),
@@ -1520,6 +1759,9 @@ def dispatch_telegram_if_signals(result: dict, allow_duplicate: bool = False) ->
     - 현금 확보를 위해 매도 신호를 상단에 먼저 출력
     - 계좌별 1/N 분할 비중 및 지정가 주문 권장가 명시
     """
+    if result.get("backtest"):
+        return dispatch_backtest_alerts(result, allow_duplicate)
+
     today_str = result["today_str"]
     cycle_mode = result.get("cycle_mode", DEFAULT_CYCLE_MODE)
     top_n = result.get("top_n", DEFAULT_TOP_N_PER_ACCOUNT)
@@ -1578,7 +1820,7 @@ def dispatch_telegram_if_signals(result: dict, allow_duplicate: bool = False) ->
         for _, r in items:
             lines.append(
                 f"• {r['name']} ({r['code']} | {r['market']})\n"
-                f"  - 현재 기준가: {format_price(r['close'], r['market'])} | 지정가 권장상한(+1.5%): {format_price(r['limit_rec_price'], r['market'])}\n"
+                f"  - 현재 기준가: {format_price(r['close'], r['market'])} | 매수 상한가: {format_price(r['limit_rec_price'], r['market'])}\n"
                 f"  - 손절가(-8%): {format_price(r['stop_loss_price'], r['market'])}\n"
                 f"  - 선정 사유: {r['buy_reason']}"
             )
@@ -1647,6 +1889,10 @@ def run_streamlit_app():
         st.text_input("GitHub Personal Access Token (gist 권한)", type="password", key="ui_gist_token")
         st.text_input("GitHub Gist ID", key="ui_gist_id", placeholder="예: a1b2c3d4e5f6...")
 
+    if BACKTEST_MODE:
+        st.info("백테스트 방식(1D_SWING): 주식·ETF 매수 후보는 14:50에 알립니다(ETF 15:19, 주식 15:25까지). 매도는 확정 일봉 기준, -8% 손절은 즉시 알립니다. "
+                "보유종목에 매수일·평단가를 정확히 입력하고, 판 종목은 삭제하세요.")
+
     tab_scan, tab_holdings = st.tabs(["⏱️ 5분 오토 스캔", "💼 보유종목 등록 (스캔 & 확인)"])
 
     # --------------------------------------------------------------------------
@@ -1666,12 +1912,14 @@ def run_streamlit_app():
             top_n_choice = st.selectbox(
                 "계좌당 분할수",
                 options=[2, 3, 4, 5],
-                index=1,  # 기본 3종목 분할 (각 33.3%)
+                index=[2, 3, 4, 5].index(DEFAULT_TOP_N_PER_ACCOUNT),
                 format_func=lambda n: f"{n}종목 ({100//n}%)",
             )
 
         active_cfg = CYCLE_PRESETS[selected_cycle]
         st.caption(f"📋 **적용 규칙:** {active_cfg['desc']}")
+        if USE_STOCK_LEADER_FILTER and active_cfg.get("leader_filter"):
+            st.caption("🏆 **주식 추가 조건:** 120일선 위 · 252일 고가 90% 이상 · 120일 수익률 상위 10% · 지수 20·60일선 위")
 
         c_opt1, c_opt2 = st.columns(2)
         with c_opt1:
@@ -1722,7 +1970,15 @@ def run_streamlit_app():
             run_crypto_only = False
             run_mode_label = ""
 
-            if manual_clicked:
+            eod_due = (BACKTEST_MODE and auto_enabled and now_kst.weekday() < 5
+                       and now_kst.hour * 100 + now_kst.minute >= 1540
+                       and st.session_state.get("eod_done") != now_kst.date())
+
+            if eod_due and not manual_clicked:
+                st.session_state["eod_done"] = now_kst.date()
+                should_run = True
+                run_mode_label = f"장 마감 전체 스캔 [{selected_cycle}]"
+            elif manual_clicked:
                 should_run = True
                 run_crypto_only = False
                 run_mode_label = f"수동 전체 스캔 [{selected_cycle}]"
@@ -1844,7 +2100,7 @@ def run_streamlit_app():
                             )
                             st.write(
                                 f"- **현재 기준가:** `{format_price(r['close'], r['market'])}` | "
-                                f"**지정가 주문 권장상한(+1.5%):** `{format_price(r['limit_rec_price'], r['market'])}`\n"
+                                f"**매수 상한가:** `{format_price(r['limit_rec_price'], r['market'])}`\n"
                                 f"- **손절가(-8%):** `{format_price(r['stop_loss_price'], r['market'])}` "
                                 f"(1차 PSAR 지지선: {format_price(r['psar'], r['market'])})"
                             )
@@ -1997,6 +2253,7 @@ def run_streamlit_app():
                 selected_rows = normalized_df[normalized_df["선택"] == True] if not normalized_df.empty else normalized_df
                 selected_count = len(selected_rows)
 
+                buy_date = st.date_input("새로 등록하는 종목의 실제 매수일", value=get_kst_now().date())
                 col_add_btn, col_gap, col_save_btn = st.columns([1.3, 1.0, 2.7])
                 with col_add_btn:
                     if st.button("➕ 종목 추가", use_container_width=True):
@@ -2051,7 +2308,7 @@ def run_streamlit_app():
                                     "market": mkt_v,
                                     "code": code_v,
                                     "name": name_v,
-                                    "entry_date": get_kst_now().strftime("%Y-%m-%d"),
+                                    "entry_date": buy_date.strftime("%Y-%m-%d"),
                                     "entry_price": px_v,
                                     "peak_price": px_v,
                                     "quantity": qty_v,
@@ -2063,6 +2320,9 @@ def run_streamlit_app():
                             elif valid_added:
                                 updated_holdings = list(st.session_state["holdings"])
                                 for item in valid_added:
+                                    for old in updated_holdings:  # 기존 보유분은 원래 매수일 유지
+                                        if old["code"] == item["code"] and old["account"] == item["account"]:
+                                            item["entry_date"] = old.get("entry_date", item["entry_date"])
                                     updated_holdings = [
                                         h for h in updated_holdings
                                         if not (h["code"] == item["code"] and h["account"] == item["account"])
@@ -2146,11 +2406,15 @@ if __name__ == "__main__":
     parser.add_argument("--cli", action="store_true")
     parser.add_argument("--cycle", type=str, default=DEFAULT_CYCLE_MODE, choices=list(CYCLE_PRESETS.keys()))
     parser.add_argument("--top-n", type=int, default=DEFAULT_TOP_N_PER_ACCOUNT)
+    parser.add_argument("--holdings", action="store_true")  # 보유종목만 빠르게 점검
     args, _ = parser.parse_known_args()
 
     if args.cli:
         now_cli = get_kst_now()
-        crypto_only_cli = not is_krx_regular_session(now_cli)
+        if BACKTEST_MODE:  # 평일 09시 이후는 주식 포함, 그 외는 코인만
+            crypto_only_cli = not (now_cli.weekday() < 5 and now_cli.hour >= 9)
+        else:
+            crypto_only_cli = not is_krx_regular_session(now_cli)
         holdings_cli = load_json_file(HOLDINGS_FILE, [])
         res_cli = execute_full_scan(
             holdings_cli,
@@ -2161,6 +2425,7 @@ if __name__ == "__main__":
             enforce_confirm_window=True,
             is_manual_scan=False,
             crypto_only=crypto_only_cli,
+            holdings_only=args.holdings,
         )
         sent, info = dispatch_telegram_if_signals(res_cli, allow_duplicate=False)
         print(
