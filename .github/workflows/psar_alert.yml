@@ -1,0 +1,32 @@
+# GitHub 저장소의 .github/workflows/psar_alert.yml 로 저장 (시각은 UTC, KST = UTC+9)
+name: psar-alert
+on:
+  schedule:
+    - cron: "*/10 0-6 * * 1-5"   # 장중: 보유종목 손절 점검
+    - cron: "50 5 * * 1-5"       # KST 14:50 주식·ETF 매수 후보
+    - cron: "5 0 * * *"          # KST 09:05 코인 매수·매도 신호
+    - cron: "50 6 * * 1-5"       # KST 15:50 장 마감 신호
+    - cron: "20 7-23 * * *"      # 그 외 시간: 보유 코인 손절 점검
+  workflow_dispatch:
+concurrency:
+  group: psar-alert-${{ github.event.schedule }}
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      GITHUB_GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+      GITHUB_GIST_ID: ${{ secrets.GIST_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install finance-datareader streamlit pandas numpy requests beautifulsoup4 pillow
+      - run: |
+          if [ "${{ github.event.schedule }}" = "50 5 * * 1-5" ] || [ "${{ github.event.schedule }}" = "5 0 * * *" ] || [ "${{ github.event.schedule }}" = "50 6 * * 1-5" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            python psar_alert_bot_bt.py --cli
+          else
+            python psar_alert_bot_bt.py --cli --holdings
+          fi
