@@ -25,11 +25,11 @@ KST = timezone(timedelta(hours=9))
 # ==============================================================================
 # 0. Streamlit 모바일 웹앱 기본 설정 및 기본 인증 정보
 # ==============================================================================
-DEFAULT_TELEGRAM_BOT_TOKEN = "9083402426:AAHbzftS7ZvRE8_oV3aeTp0Fh0466M1pDJ4"
-DEFAULT_TELEGRAM_CHAT_ID = "560069996"
-DEFAULT_GEMINI_API_KEY = ""
-DEFAULT_GITHUB_GIST_TOKEN = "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"
-DEFAULT_GITHUB_GIST_ID = "caa13a4c91e7616ced5690d8cbe409d7"
+DEFAULT_TELEGRAM_BOT_TOKEN = ""  # st.secrets 또는 환경변수에 설정
+DEFAULT_TELEGRAM_CHAT_ID = ""  # st.secrets 또는 환경변수에 설정
+DEFAULT_GEMINI_API_KEY = ""  # st.secrets 또는 환경변수에 설정
+DEFAULT_GITHUB_GIST_TOKEN = ""  # st.secrets 또는 환경변수에 설정
+DEFAULT_GITHUB_GIST_ID = ""  # st.secrets 또는 환경변수에 설정
 
 if "STREAMLIT_SERVER_PORT" in os.environ or os.getenv("RUN_CLI") != "1":
     try:
@@ -95,7 +95,7 @@ CYCLE_PRESETS = {
         "stock_ma_bars": 20,
         "high_lookback_bars": 60,
         "high_min_ratio": 0.90,
-        "val_scale": 0.25,
+        "val_scale": 0.25,             # 일간 거래대금 (주식 50억, ETF 12.5억, 코인 50억)
         "vol_avg_bars": 20,
         "vol_surge_ratio": 1.50,
         "min_candle_strength": 0.60,
@@ -103,8 +103,8 @@ CYCLE_PRESETS = {
         "rsi_min": 55.0,
         "rsi_max": 78.0,
         "mom_bars": 20,
-        "trailing_trigger_pct": 0.15,
-        "trailing_low_bars": 5,
+        "trailing_trigger_pct": 0.15,  # +15% 도달 시 트레일링 가동
+        "trailing_low_bars": 5,        # 직전 5거래일 최저가 이탈 시 익절
         "hard_stop_pct": HARD_STOP_LOSS_PCT,
         "psar_af": (0.03, 0.03, 0.25),
     },
@@ -289,6 +289,18 @@ def get_session_status_summary(now_kst: datetime, cycle_mode: str) -> dict:
         "crypto_buy_ok": crypto_buy_ok,
         "etf_lp_gap": lp_gap,
     }
+
+
+BAR_ANCHOR = pd.Timestamp("2000-01-03")  # 2일·3일봉 묶음의 고정 기준일 (조회 시작일과 무관)
+
+
+def resample_bars(daily_df: pd.DataFrame, rule: str, agg: dict) -> pd.DataFrame:
+    """일봉을 상위 주기 봉으로 변환. N일봉은 고정 기준일로 묶어 매일 동일한 구성을 유지"""
+    if rule not in ("2D", "3D"):
+        return daily_df.resample(rule).agg(agg).dropna()
+    keys = (daily_df.index.normalize() - BAR_ANCHOR).days // int(rule[0])
+    bars = daily_df.assign(_date=daily_df.index).groupby(keys).agg({**agg, "_date": "last"})
+    return bars.set_index("_date").dropna()
 
 
 def calculate_psar(df: pd.DataFrame, af_start=0.03, af_step=0.03, af_max=0.25) -> pd.Series:
@@ -621,48 +633,44 @@ def get_symbol_lookup_catalog() -> dict:
 # 4. Gemini Vision API 기반 계좌잔고 캡쳐 자동 추출 엔진
 # ==============================================================================
 def get_gemini_api_key() -> str:
-    """
-    Google AI Studio에서 발급한 최신 Gemini API Key 조회
-    (UI 직접 입력값 -> 코드 기본값 -> Streamlit Secrets -> 환경변수 순)
-    """
-    ui_key = st.session_state.get("ui_gemini_api_key", "").strip()
-    if ui_key and ui_key.startswith(("AQ.", "AIza")):
-        return ui_key
-    if DEFAULT_GEMINI_API_KEY and DEFAULT_GEMINI_API_KEY.strip():
-        return DEFAULT_GEMINI_API_KEY.strip()
+    """세션 입력값 -> 환경변수 -> st.secrets -> 기본값 순으로 Gemini API Key 조회"""
+    key = st.session_state.get("ui_gemini_api_key", "").strip()
+    if not key:
+        key = os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GOOGLE_API_KEY", "").strip()
     try:
-        if "GEMINI_API_KEY" in st.secrets:
-            sec_key = str(st.secrets["GEMINI_API_KEY"]).strip()
-            if sec_key:
-                return sec_key
+        if not key and "GEMINI_API_KEY" in st.secrets:
+            key = str(st.secrets["GEMINI_API_KEY"]).strip()
+        if not key and "GOOGLE_API_KEY" in st.secrets:
+            key = str(st.secrets["GOOGLE_API_KEY"]).strip()
     except Exception:
         pass
-    return os.getenv("GEMINI_API_KEY", "").strip()
+    if not key:
+        key = DEFAULT_GEMINI_API_KEY.strip()
+    return key
 
 
 def extract_holdings_with_gemini(image_bytes: bytes, api_key: str) -> tuple[pd.DataFrame, str]:
     """
-    Google AI Studio Gemini Vision API(gemini-3.5-flash-lite)를 호출하여
-    계좌잔고 캡쳐화면에서 보유 종목(계좌구분, 종목코드, 종목명, 진입 평단가, 보유 수량)을 JSON으로 고속 추출
+    Gemini Vision API(gemini-3.8-flash / gemini-flash-latest)를 호출하여 계좌잔고 캡쳐화면에서
+    보유 종목(계좌구분, 종목코드, 종목명, 진입 평단가, 보유 수량)을 고속 JSON 구조화 출력으로 정밀 추출
     """
     columns = ["선택", "계좌 구분", "종목코드", "종목명", "진입 평단가 (원)", "보유 수량", "손절가 (-8%)"]
     if not api_key:
         return pd.DataFrame(columns=columns), "Gemini API Key가 입력되지 않았습니다."
 
     pil_img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-    max_w = 1024
+    max_w = 1280
     if pil_img.width > max_w:
         ratio = max_w / float(pil_img.width)
         new_h = max(1, int(pil_img.height * ratio))
         pil_img = pil_img.resize((max_w, new_h), Image.Resampling.LANCZOS)
 
     buf = io.BytesIO()
-    pil_img.save(buf, format="JPEG", quality=85)
+    pil_img.save(buf, format="JPEG", quality=88)
     b64_image = base64.b64encode(buf.getvalue()).decode("utf-8")
 
     prompt = """
 한국 증권사(삼성증권 mPOP, 키움, 미래에셋, 한국투자, NH나무, 토스증권 등) 및 업비트(Upbit) 계좌잔고 캡쳐 이미지에서 보유 종목을 추출해 JSON 배열로 반환하세요.
-각 원소는 {"account": "일반계좌|연금계좌|업비트계좌", "code": "종목코드", "name": "종목명", "entry_price": 평단가숫자, "quantity": 수량숫자} 형식이어야 합니다.
 
 [추출 규칙]
 1. name: 화면에 표시된 종목명 또는 코인명 (예: "삼성전자", "SK하이닉스", "TIGER 미국S&P500", "비트코인")
@@ -673,40 +681,41 @@ def extract_holdings_with_gemini(image_bytes: bytes, api_key: str) -> tuple[pd.D
 6. 보이는 모든 보유 종목을 순서대로 누락 없이 포함하세요.
 """.strip()
 
-    schema_obj = {
-        "type": "ARRAY",
-        "items": {
-            "type": "OBJECT",
-            "properties": {
-                "account": {
-                    "type": "STRING",
-                    "enum": ["일반계좌", "연금계좌", "업비트계좌"],
+    base_gen_config = {
+        "temperature": 0.0,
+        "responseMimeType": "application/json",
+        "responseSchema": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "account": {
+                        "type": "STRING",
+                        "enum": ["일반계좌", "연금계좌", "업비트계좌"],
+                    },
+                    "code": {"type": "STRING"},
+                    "name": {"type": "STRING"},
+                    "entry_price": {"type": "NUMBER"},
+                    "quantity": {"type": "NUMBER"},
                 },
-                "code": {"type": "STRING"},
-                "name": {"type": "STRING"},
-                "entry_price": {"type": "NUMBER"},
-                "quantity": {"type": "NUMBER"},
+                "required": ["account", "code", "name", "entry_price", "quantity"],
             },
-            "required": ["account", "code", "name", "entry_price", "quantity"],
         },
     }
 
     last_err = ""
     raw_items = None
     attempts = [
-        ("gemini-3.5-flash-lite", True),
-        ("gemini-3.5-flash-lite", False),
+        ("gemini-3.8-flash", True),
+        ("gemini-3.8-flash", False),
         ("gemini-flash-latest", True),
-        ("gemini-3-flash-preview", True),
+        ("gemini-flash-latest", False),
     ]
 
-    for model_name, use_schema in attempts:
-        gen_cfg = {
-            "temperature": 0.0,
-            "responseMimeType": "application/json",
-        }
-        if use_schema:
-            gen_cfg["responseSchema"] = schema_obj
+    for model_name, disable_thinking in attempts:
+        gen_cfg = dict(base_gen_config)
+        if disable_thinking:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
 
         payload = {
             "contents": [
@@ -727,7 +736,7 @@ def extract_holdings_with_gemini(image_bytes: bytes, api_key: str) -> tuple[pd.D
 
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
         try:
-            resp = requests.post(url, json=payload, timeout=(10, 25))
+            resp = requests.post(url, json=payload, timeout=(10, 90))
             if resp.status_code != 200:
                 try:
                     err_msg = resp.json().get("error", {}).get("message", resp.text[:200])
@@ -745,13 +754,11 @@ def extract_holdings_with_gemini(image_bytes: bytes, api_key: str) -> tuple[pd.D
             text_out = candidates[0].get("content", {}).get("parts", [{}])[0].get("text", "").strip()
             text_out = re.sub(r"^```(?:json)?\s*|\s*```$", "", text_out).strip()
             parsed = json.loads(text_out)
-            if isinstance(parsed, dict):
-                parsed = parsed.get("holdings") or parsed.get("items") or []
             if isinstance(parsed, list):
                 raw_items = parsed
                 break
         except Exception as e:
-            last_err = f"Gemini 호출 예외 ({model_name}): {e}"
+            last_err = f"Gemini 호출 예외: {e}"
 
     if raw_items is None:
         return pd.DataFrame(columns=columns), last_err or "Gemini 추출 실패"
@@ -935,7 +942,7 @@ def fetch_market_bull_status(end_date: str, cfg: dict, crypto_only: bool = False
         if daily_df is None or daily_df.empty:
             return False
         if rule:
-            bar_df = daily_df.resample(rule).agg({"Close": "last"}).dropna()
+            bar_df = resample_bars(daily_df, rule, {"Close": "last"})
         else:
             bar_df = daily_df[["Close"]].dropna().copy()
         if len(bar_df) < ma_bars:
@@ -971,13 +978,13 @@ def evaluate_composite_screener(daily_df: pd.DataFrame, market: str, cfg: dict) 
 
     rule = cfg["resample_rule"]
     if rule:
-        df = daily_df.resample(rule).agg({
+        df = resample_bars(daily_df, rule, {
             "Open": "first",
             "High": "max",
             "Low": "min",
             "Close": "last",
             "Volume": "sum",
-        }).dropna()
+        })
     else:
         df = daily_df[["Open", "High", "Low", "Close", "Volume"]].dropna().copy()
 
@@ -1068,7 +1075,12 @@ def evaluate_composite_screener(daily_df: pd.DataFrame, market: str, cfg: dict) 
             f"양봉강도 {c_str:.2f} | RSI(14) {rsi_val:.1f}"
         )
 
+    last_day = daily_df.dropna(subset=["Close"])
+
     return {
+        "day_date": last_day.index[-1].strftime("%Y-%m-%d"),
+        "day_high": float(last_day["High"].iloc[-1]),
+        "day_low": float(last_day["Low"].iloc[-1]),
         "as_of_date": df.index[-1].strftime("%Y-%m-%d"),
         "close": close_px,
         "high": high_px,
@@ -1185,6 +1197,7 @@ def _write_to_gist(filename: str, data) -> bool:
 
 
 def load_json_file(path: str, default_val):
+    # 1. 로컬 파일 우선 확인
     if os.path.exists(path):
         try:
             with open(path, "r", encoding="utf-8") as f:
@@ -1192,6 +1205,7 @@ def load_json_file(path: str, default_val):
         except Exception:
             pass
 
+    # 2. 서버 재시작 등으로 로컬 파일이 없으면 GitHub Gist 클라우드 백업에서 자동 복원
     gist_data = _read_from_gist(os.path.basename(path))
     if gist_data is not None:
         try:
@@ -1210,6 +1224,7 @@ def save_json_file(path: str, data):
             json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception:
         pass
+    # GitHub Gist가 설정되어 있으면 클라우드에도 동시 저장
     _write_to_gist(os.path.basename(path), data)
 
 
@@ -1289,8 +1304,10 @@ def evaluate_holdings_sell_signals(
             continue
 
         close_px = info["close"]
-        high_px = info["high"]
-        low_px = info["low"]
+        # 매수(등록) 당일의 고가·저가는 매수 전 가격일 수 있으므로 현재가만 사용
+        after_entry = str(h.get("entry_date", "")) < info["day_date"]
+        high_px = info["day_high"] if after_entry else close_px
+        low_px = info["day_low"] if after_entry else close_px
         psar_px = info["psar"]
         prev_low = info["prev_low"]
 
@@ -1303,6 +1320,7 @@ def evaluate_holdings_sell_signals(
         rec_exit_price = close_px * (1.0 - SLIPPAGE_RATE)
         stop_px = entry_price * (1.0 + hard_stop_pct)
 
+        # 2단계 급락 경보 (-12%) 및 1단계 칼손절 (-8%) 판정
         min_ref_ret = min(close_px / entry_price - 1.0, (low_px / entry_price - 1.0) if intraday_hard_stop else 0.0)
         emergency_stop = min_ref_ret <= EMERGENCY_STOP_LOSS_PCT
         close_stop = (close_px / entry_price - 1.0) <= hard_stop_pct
@@ -1359,6 +1377,7 @@ def evaluate_holdings_sell_signals(
             "current_price": close_px,
             "rec_exit_price": rec_exit_price,
             "return_pct": round(ret_pct, 2),
+            "day_date": info["day_date"],
             "psar": psar_px,
             "quantity": h.get("quantity", 0),
             "sell_type": sell_type,
@@ -1370,7 +1389,6 @@ def evaluate_holdings_sell_signals(
         else:
             keep_list.append(rec)
 
-    save_json_file(HOLDINGS_FILE, holdings)
     return sell_alerts, keep_list
 
 
@@ -1428,6 +1446,7 @@ def execute_full_scan(
 
     scan_coverage_pct = round(len(scanned_map) / total_tasks * 100.0, 1)
 
+    # 확정 매수 추천(buy_recs) vs 장중 미확정 예비 후보(prelim_recs) 분리
     buy_recs = {"일반계좌": [], "연금계좌": [], "업비트계좌": []}
     prelim_recs = {"일반계좌": [], "연금계좌": [], "업비트계좌": []}
 
@@ -1440,7 +1459,11 @@ def execute_full_scan(
         in_confirm_win = is_buy_confirm_window(now_dt, res["market"], cycle_mode)
         res["is_confirmed_window"] = in_confirm_win
 
-        if not enforce_confirm_window or in_confirm_win:
+        stale = res["market"] != "CRYPTO" and res["day_date"] != today_str
+        if stale:
+            res["is_confirmed_window"] = False
+
+        if not stale and (not enforce_confirm_window or in_confirm_win):
             buy_recs[res["account"]].append(res)
         else:
             prelim_recs[res["account"]].append(res)
@@ -1460,6 +1483,10 @@ def execute_full_scan(
         cfg,
         intraday_hard_stop=intraday_hard_stop,
     )
+
+    # 최고가 갱신분을 '전체' 보유목록으로 저장 (빈 목록으로는 덮어쓰지 않음)
+    if holdings:
+        save_json_file(HOLDINGS_FILE, holdings)
 
     return {
         "timestamp": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
@@ -1511,6 +1538,8 @@ def dispatch_telegram_if_signals(result: dict, allow_duplicate: bool = False) ->
                 new_buys[acc].append((key, r))
 
     for s in result["sell_alerts"]:
+        if s["market"] != "CRYPTO" and s["day_date"] != today_str:
+            continue  # 휴장일·데이터 미갱신: 과거 시세로는 알림을 보내지 않음
         key = f"SELL|{cycle_mode}|{s['account']}|{s['code']}|{s['sell_type']}"
         if allow_duplicate or (key not in today_sent_keys):
             new_sells.append((key, s))
@@ -1529,6 +1558,7 @@ def dispatch_telegram_if_signals(result: dict, allow_duplicate: bool = False) ->
             f"⚠️ [데이터 수집 경고] 전체 {result['total_universe']}종목 중 {result['scanned_count']}종목만 조회됨 ({result['scan_coverage_pct']}%)"
         )
 
+    # 1. 매도 추천 최우선 출력 (신규 매수 전 현금 확보 유도)
     if new_sells:
         lines.append(f"\n🔴 [1순위: 보유 종목 매도 추천 - 현금 확보] ({len(new_sells)}종목)")
         for _, s in new_sells:
@@ -1539,6 +1569,7 @@ def dispatch_telegram_if_signals(result: dict, allow_duplicate: bool = False) ->
                 f"  - 선정 사유: {s['sell_reason']}"
             )
 
+    # 2. 계좌별 확정 신규 매수 추천
     for acc in ["일반계좌", "연금계좌", "업비트계좌"]:
         items = new_buys[acc]
         if not items:
@@ -1578,8 +1609,8 @@ def run_streamlit_app():
     st.session_state.setdefault("ui_tg_chat_id", DEFAULT_TELEGRAM_CHAT_ID)
     st.session_state.setdefault("ui_gist_token", DEFAULT_GITHUB_GIST_TOKEN)
     st.session_state.setdefault("ui_gist_id", DEFAULT_GITHUB_GIST_ID)
-    if not st.session_state.get("ui_gemini_api_key", "").strip():
-        st.session_state["ui_gemini_api_key"] = get_gemini_api_key()
+    if "ui_gemini_api_key" not in st.session_state:
+        st.session_state["ui_gemini_api_key"] = ""
 
     draft_cols = ["선택", "계좌 구분", "종목코드", "종목명", "진입 평단가 (원)", "보유 수량", "손절가 (-8%)"]
     if "ocr_draft_df" not in st.session_state:
@@ -1594,7 +1625,7 @@ def run_streamlit_app():
             "Gemini API Key (계좌잔고 캡쳐 AI 추출용)",
             type="password",
             key="ui_gemini_api_key",
-            placeholder="AQ.Ab8RN6... (Google AI Studio에서 발급)",
+            placeholder="AIzaSy... (Google AI Studio에서 발급)",
         )
         st.divider()
         tg_t_in = st.text_input("Telegram Bot Token", type="password", key="ui_tg_token")
@@ -1635,7 +1666,7 @@ def run_streamlit_app():
             top_n_choice = st.selectbox(
                 "계좌당 분할수",
                 options=[2, 3, 4, 5],
-                index=1,
+                index=1,  # 기본 3종목 분할 (각 33.3%)
                 format_func=lambda n: f"{n}종목 ({100//n}%)",
             )
 
@@ -1768,6 +1799,7 @@ def run_streamlit_app():
                 mom_bars_disp = result.get("mom_bars", 20)
                 slot_pct_disp = round(100.0 / max(1, result.get("top_n", 3)), 1)
 
+                # 1. 보유 종목 매도 추천 (현금 확보 최우선)
                 st.subheader(f"🔴 1순위: 보유 종목 매도 추천 ({len(result['sell_alerts'])}종목)")
                 if not result["sell_alerts"]:
                     st.success(
@@ -1788,6 +1820,7 @@ def run_streamlit_app():
                             )
                             st.error(f"**매도 선정 사유:** {s['sell_reason']}")
 
+                # 2. 계좌별 확정 신규 매수 추천
                 st.subheader(f"🟢 2순위: 계좌별 확정 신규 매수 추천 (1종목당 계좌자산의 {slot_pct_disp}%)")
                 account_meta = [
                     ("일반계좌", "KOSPI · KOSDAQ 시총 3,000억↑ (종가 확정 구간: 평일 14:50~15:25)"),
@@ -1817,6 +1850,7 @@ def run_streamlit_app():
                             )
                             st.info(f"**매수 선정 사유:** {r['buy_reason']}")
 
+                # 3. 장중 미확정 예비 포착 후보 (거짓 돌파 필터로 보류된 장중 진행형 종목)
                 prelim_all = result.get("prelim_recs", {})
                 total_prelim = sum(len(v) for v in prelim_all.values())
                 if total_prelim > 0:
@@ -1830,6 +1864,7 @@ def run_streamlit_app():
                                     f"모멘텀: `{r['mom_pct']:+.2f}%` | {r['buy_reason']}"
                                 )
 
+                # 4. 보유 유지(HOLD) 현황
                 if result["keep_list"]:
                     st.subheader(f"🔵 보유 유지(HOLD) 현황 ({len(result['keep_list'])}종목)")
                     for k in result["keep_list"]:
@@ -1855,8 +1890,17 @@ def run_streamlit_app():
                 st.markdown("#### 📸 1단계: 계좌잔고 캡쳐화면 Gemini AI 자동 스캔")
 
                 active_gemini_key = get_gemini_api_key()
-                key_preview = f"{active_gemini_key[:14]}..." if active_gemini_key else "미입력"
-                st.caption(f"🔑 적용 중인 Gemini API Key: `{key_preview}` (Google AI Studio 연동)")
+                if not active_gemini_key:
+                    st.info("🔑 [Google AI Studio](https://aistudio.google.com/apikey)에서 발급받은 무료 Gemini API Key를 입력하면 캡쳐화면이 자동 스캔됩니다.")
+                    entered_key = st.text_input(
+                        "Gemini API Key 입력",
+                        type="password",
+                        placeholder="AIzaSy...",
+                        key="inline_gemini_key_input",
+                    )
+                    if entered_key.strip():
+                        st.session_state["ui_gemini_api_key"] = entered_key.strip()
+                        st.rerun()
 
                 uploaded_img = st.file_uploader(
                     "계좌잔고 캡쳐화면 업로드 (.png, .jpg, .jpeg, .webp)",
@@ -1866,7 +1910,7 @@ def run_streamlit_app():
 
                 if uploaded_img is not None:
                     active_gemini_key = get_gemini_api_key()
-                    file_sig = f"{uploaded_img.name}_{uploaded_img.size}_{active_gemini_key[:14]}_v35"
+                    file_sig = f"{uploaded_img.name}_{uploaded_img.size}_{active_gemini_key[:8]}"
                     img_bytes = uploaded_img.getvalue()
 
                     col_re1, col_re2 = st.columns([3, 1])
