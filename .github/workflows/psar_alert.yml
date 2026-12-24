@@ -33,11 +33,11 @@ jobs:
             "10 5 * * 1-5")
               wait=$(( $(TZ=Asia/Seoul date -d "14:50" +%s) - $(date +%s) ))
               if [ "$wait" -gt 0 ]; then sleep "$wait"; fi
-              python psar_alert_bot_bt.py --cli --report ;;
+              python app.py --cli --report ;;
             "50 6 * * 1-5"|"5 0 * * *"|"")
-              python psar_alert_bot_bt.py --cli --report ;;
+              python app.py --cli --report ;;
             "30 21 * * 1-5")
-              python psar_alert_bot_bt.py --cli --us --report ;;
+              python app.py --cli --us --report ;;
             *)
-              python psar_alert_bot_bt.py --cli --holdings ;;
+              python app.py --cli --holdings ;;
           esac
