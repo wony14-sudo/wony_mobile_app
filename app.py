@@ -58,7 +58,7 @@ CRYPTO_BUY_CONFIRM_START_HM = 830      # 업비트 일봉(09:00 마감) 확정 �
 CRYPTO_BUY_CONFIRM_END_HM = 858        # 업비트 일봉 초기화 직전 마감 (08:58 KST)
 
 CRYPTO_ALWAYS_OPEN = True              # 업비트 보유종목 리스크 감시 24시간 상시 가동
-WARMUP_DAYS = 450                      # 장기 지표 및 신고가 안정화 기간
+WARMUP_DAYS = 900                      # 장기 지표 및 신고가 안정화 기간
 MAX_WORKERS = 8                        # Naver/KRX IP 차단 방지용 안전 병렬 스레드 수
 DEFAULT_TOP_N_PER_ACCOUNT = 5          # 실전 수동 주문 피로도 완화를 위한 기본 3종목 분할
 
@@ -86,7 +86,7 @@ LIMIT_ORDER_BUFFER_PCT = 0.015         # 실전 지정가 주문 권장 상한 (
 MAX_CHASE_GAP_PCT = 0.025              # 익일 시가 추격 매수 절대 상한 (+2.5%)
 
 # [주식 주도주 조건] 1D_SWING의 일반계좌 주식에만 적용 (백테스트 검증 전 후보 조건)
-USE_STOCK_LEADER_FILTER = True         # False면 기존 조건으로 되돌림
+USE_STOCK_LEADER_FILTER = False        # False면 기존 조건으로 되돌림
 LEADER_MA_BARS = 120                   # 종가 > 120일선
 LEADER_HIGH_BARS = 252                 # 252일 고가의
 LEADER_HIGH_RATIO = 0.90               # 90% 이상
@@ -96,6 +96,19 @@ LEADER_INDEX_MA = 60                   # 지수가 20일선과 60일선 모두 �
 
 # [백테스트 방식] 1D_SWING: 완성된 일봉으로 판정 → 다음 거래일 시가 매매, -8% 손절만 즉시
 BACKTEST_MODE = True
+
+# [관심 후보] 전략 매수 신호가 없는 계좌에 완화 조건 1종목을 참고용으로 알림 (백테스트 안 됨)
+WATCH_PICK_ENABLED = True
+WATCH_IGNORE_MARKET_FILTER = False   # True면 하락장에서도 후보를 냄
+
+# [기본 전략] 주봉 PSAR 상향 전환 (AF 시작 0.01, 증가 0.01, 최대 0.4)
+WEEKLY_PSAR_MODE = True
+WEEKLY_PSAR_AF = (0.01, 0.01, 0.40)
+WEEKLY_TRAIL_TRIGGER = 0.25            # +25% 후
+WEEKLY_TRAIL_WEEKS = 2                 # 직전 2주 저가를 주간 종가가 이탈하면 익절
+
+# [가짜 상승 필터] 4개 항목 중 통과해야 하는 최소 개수 (0 = 끔)
+FAKE_FILTER_MIN = 2
 
 # 백테스팅 검증 주기별 파라미터 프리셋
 CYCLE_PRESETS = {
@@ -1062,6 +1075,96 @@ def completed_bars(daily: pd.DataFrame, market: str, now: datetime) -> pd.DataFr
     return daily[days < now.date()]
 
 
+def weekly_psar_state(daily: pd.DataFrame) -> pd.DataFrame:
+    """날짜별로 '그날까지 알 수 있는' 주봉 PSAR 값 계산 (앱·백테스트 공용, 미래 데이터 미사용)
+    buy: 진행 중인 주봉이 처음 상향 전환한 날 / w_*: 마지막 확정 주봉"""
+    af0, step, af_max = WEEKLY_PSAR_AF
+    d = daily[["High", "Low", "Close"]].dropna()
+    weeks = d.index.to_period("W-FRI")
+    groups = [g for _, g in d.groupby(weeks, sort=True)]
+    H, L, C, P = [], [], [], []
+    rows, done = [], (np.nan, np.nan, np.nan, None)
+    bull, ep, af = True, np.nan, af0
+
+    def next_sar(high, low):
+        sar = P[-1] + af * (ep - P[-1])
+        if bull:
+            sar = min(sar, L[-1], L[-2])
+            return (ep, True) if low < sar else (sar, False)
+        sar = max(sar, H[-1], H[-2])
+        return (ep, True) if high > sar else (sar, False)
+
+    for i, g in enumerate(groups):
+        high = g["High"].cummax().values
+        low = g["Low"].cummin().values
+        close = g["Close"].values
+        fired = False
+        for k, day in enumerate(g.index):
+            buy = False
+            if i >= 2:
+                sar, _ = next_sar(high[k], low[k])
+                cross = C[-1] <= P[-1] and close[k] > sar
+                buy, fired = bool(cross and not fired), fired or bool(cross)
+            if day.weekday() >= 4 and i >= 2:  # 금요일 이후면 이번 주 확정
+                prev_low = min(L[-WEEKLY_TRAIL_WEEKS:])
+                rows.append((day, buy, close[k], next_sar(high[k], low[k])[0], prev_low, day))
+            else:
+                rows.append((day, buy, *done))
+
+        # 주 마감: PSAR 상태 갱신
+        wh, wl, wc = high[-1], low[-1], close[-1]
+        if i == 0:
+            P.append(np.nan)
+        elif i == 1:
+            bull = wc >= C[0]
+            P.append(L[0] if bull else H[0])
+            ep = wh if bull else wl
+        else:
+            sar, flipped = next_sar(wh, wl)
+            if flipped:
+                bull = not bull
+                ep, af = (wh if bull else wl), af0
+            elif (bull and wh > ep) or (not bull and wl < ep):
+                ep, af = (wh if bull else wl), min(af + step, af_max)
+            done = (wc, sar, min(L[-WEEKLY_TRAIL_WEEKS:]), g.index[-1])
+            P.append(sar)
+        H.append(wh)
+        L.append(wl)
+        C.append(wc)
+    return pd.DataFrame(rows, columns=["date", "buy", "w_close", "w_psar", "w_prev_low", "week_date"]).set_index("date")
+
+
+def fake_rally_score(daily: pd.DataFrame) -> pd.DataFrame:
+    """날짜별 4개 점검 결과 (그날까지의 데이터만 사용)"""
+    c, v = daily["Close"], daily["Volume"]
+    ma100 = c.rolling(100).mean()
+    low5, high5 = daily["Low"].rolling(5).min(), daily["High"].rolling(5).max()
+    return pd.DataFrame({
+        "거래량증가": v.rolling(5).mean() >= v.rolling(20).mean().shift(5) * 1.2,
+        "장기추세": (c > ma100) & (ma100 > ma100.shift(20)),
+        "고점마감": (c - low5) >= (high5 - low5) * 0.6,
+        "과열아님": c <= c.rolling(20).mean() * 1.15,
+    })
+
+
+def apply_weekly_psar(res: dict, daily: pd.DataFrame, market: str, cfg: dict) -> None:
+    """검색 결과의 매수·매도 판정을 주봉 PSAR 기준으로 교체 (거래량·RSI·캔들 조건 없음)"""
+    last = weekly_psar_state(daily).iloc[-1]
+    base = (BASE_MIN_VAL_US if market.startswith("US") else
+            {"ETF": BASE_MIN_VAL_ETF, "CRYPTO": BASE_MIN_VAL_CRYPTO}.get(market, BASE_MIN_VAL_STOCK))
+    value = (daily["Close"] * daily["Volume"]).tail(5).mean()
+    checks = fake_rally_score(daily).iloc[-1]
+    res["score"] = int(checks.sum())
+    res["is_buy"] = bool(last["buy"] and value >= base * cfg["val_scale"] and res["score"] >= FAKE_FILTER_MIN)
+    res["buy_reason"] = (f"주봉 PSAR 상향 전환 (AF {WEEKLY_PSAR_AF[1]}/{WEEKLY_PSAR_AF[2]}) "
+                         f"| 가짜상승 점검 {res['score']}/4: {', '.join(checks[checks].index) or '없음'}")
+    if pd.notna(last["week_date"]):
+        res["sell_close"] = float(last["w_close"])
+        res["sell_psar"] = float(last["w_psar"])
+        res["sell_prev_low"] = float(last["w_prev_low"])
+        res["week_date"] = last["week_date"].strftime("%Y-%m-%d")
+
+
 def evaluate_composite_screener(daily_df: pd.DataFrame, market: str, cfg: dict) -> dict | None:
     """선택된 주기(cfg)의 복합 검색식 조건(PSAR+이평선+신고가+수급+RSI) 실시간 판정"""
     if daily_df is None or daily_df.empty:
@@ -1230,14 +1333,20 @@ def _worker_scan_ticker(task: tuple):
                 res.update(live_date=live.name.strftime("%Y-%m-%d"), live_low=float(live["Low"]),
                            live_close=float(live["Close"]), bars=bars[["High", "Low", "Close"]].tail(260))
                 res["limit_rec_price"] = res["max_limit_price"] = res["close"] * (1 + MAX_CHASE_GAP_PCT)
+                res["watch_ok"] = is_watch_ok(bars, market, cfg)
+                if WEEKLY_PSAR_MODE:
+                    apply_weekly_psar(res, bars, market, cfg)
                 now = get_kst_now()
                 if (market != "CRYPTO" and is_buy_confirm_window(now, market)
                         and res["live_date"] == now.strftime("%Y-%m-%d")):
                     pre = evaluate_composite_screener(daily, market, cfg)
                     if pre is not None:
+                        pre.update(watch_ok=is_watch_ok(daily, market, cfg))
                         pre.update(code=code, name=name, market=market, account=account, preview=True,
                                    limit_rec_price=pre["close"] * (1 + MAX_CHASE_GAP_PCT),
                                    max_limit_price=pre["close"] * (1 + MAX_CHASE_GAP_PCT))
+                        if WEEKLY_PSAR_MODE:
+                            apply_weekly_psar(pre, daily, market, cfg)
                         res["preview"] = pre
 
             res["code"] = code
@@ -1510,6 +1619,46 @@ def evaluate_holdings_sell_signals(
     return sell_alerts, keep_list
 
 
+def is_watch_ok(bars: pd.DataFrame, market: str, cfg: dict) -> bool:
+    """완화 조건: 상승 추세 유지(PSAR·20일선), 60일 고가 90% 이상, RSI 50~78, 거래대금 충족"""
+    c = bars["Close"]
+    ma = c.rolling(cfg["stock_ma_bars"]).mean()
+    base = (BASE_MIN_VAL_US if market.startswith("US") else
+            {"ETF": BASE_MIN_VAL_ETF, "CRYPTO": BASE_MIN_VAL_CRYPTO}.get(market, BASE_MIN_VAL_STOCK))
+    rsi = calculate_rsi(c, cfg["rsi_period"]).iloc[-1]
+    return bool(c.iloc[-1] > calculate_psar(bars, *cfg["psar_af"]).iloc[-1]
+                and c.iloc[-1] > ma.iloc[-1] > ma.iloc[-2]
+                and c.iloc[-1] >= bars["High"].tail(cfg["high_lookback_bars"]).max() * 0.90
+                and 50 <= rsi <= 78
+                and c.iloc[-1] * bars["Volume"].iloc[-1] >= base * cfg["val_scale"])
+
+
+def select_watch_picks(buy_map, bull_status, holdings, buy_recs, now):
+    """전략 신호가 없는 계좌마다 완화 조건 모멘텀 1위 1종목"""
+    latest = {}
+    for r in buy_map.values():
+        latest[r["market"]] = max(latest.get(r["market"], ""), r["day_date"])
+    et = now.astimezone(ZoneInfo("America/New_York"))
+    held = {h["code"] for h in holdings}
+    picks = {}
+    for acc, found in buy_recs.items():
+        if found:
+            continue
+        running = False
+        if acc == "미국계좌":
+            running = et.weekday() < 5 and 930 <= et.hour * 100 + et.minute < 1615
+        elif acc != "업비트계좌":
+            running = now.weekday() < 5 and 900 <= now.hour * 100 + now.minute < 1540
+        pool = [r for r in buy_map.values()
+                if r["account"] == acc and r.get("watch_ok") and r["code"] not in held
+                and r["day_date"] == latest[r["market"]]
+                and (not running or r.get("preview"))
+                and (WATCH_IGNORE_MARKET_FILTER or bull_status.get(r["market"], False))]
+        if pool:
+            picks[acc] = max(pool, key=lambda r: r["mom_pct"])
+    return picks
+
+
 def evaluate_holdings_backtest(holdings, scanned_map, fetch_start, end_date, cfg):
     """백테스트와 같은 청산 규칙: -8% 손절(즉시) → 트레일링 익절 → PSAR 이탈(다음 시가)"""
     sells, keeps = [], []
@@ -1533,7 +1682,7 @@ def evaluate_holdings_backtest(holdings, scanned_map, fetch_start, end_date, cfg
         since = bars[bars.index.strftime("%Y-%m-%d") >= entry_date]
         peak = max(entry, float(since["High"].max())) if len(since) else entry
         h["peak_price"] = peak
-        armed = peak / entry - 1 >= cfg["trailing_trigger_pct"]
+        armed = peak / entry - 1 >= (WEEKLY_TRAIL_TRIGGER if WEEKLY_PSAR_MODE else cfg["trailing_trigger_pct"])
         sell_type = reason = ""
 
         if info["live_date"] >= entry_date and info["live_low"] <= stop:
@@ -1542,6 +1691,15 @@ def evaluate_holdings_backtest(holdings, scanned_map, fetch_start, end_date, cfg
         elif len(since) and float(since["Low"].min()) <= stop:
             sell_type = "STOP"
             reason = f"[손절 누락] 매수 후 손절가 {format_price(stop, market)} 이탈 이력 → 즉시 매도 점검"
+        elif WEEKLY_PSAR_MODE:
+            if info.get("week_date", "") >= entry_date and len(since):
+                if armed and info["sell_close"] < info["sell_prev_low"]:
+                    sell_type = "TRAILING"
+                    reason = (f"[익절] +25% 후 주간 종가가 직전 {WEEKLY_TRAIL_WEEKS}주 저가 "
+                              f"{format_price(info['sell_prev_low'], market)} 이탈 → 다음 시가 매도")
+                elif info["sell_close"] < info["sell_psar"]:
+                    sell_type = "PSAR"
+                    reason = f"[주봉 PSAR 이탈] 주간 종가 {format_price(info['sell_close'], market)} → 다음 시가 매도"
         elif len(since):
             if armed and info["close"] < info["prev_low"]:
                 sell_type = "TRAILING"
@@ -1555,9 +1713,11 @@ def evaluate_holdings_backtest(holdings, scanned_map, fetch_start, end_date, cfg
                    stop_loss_price=stop, current_price=px, rec_exit_price=px * (1 - SLIPPAGE_RATE),
                    return_pct=round((px / entry - 1) * 100, 2), psar=info["psar"],
                    quantity=h.get("quantity", 0), sell_type=sell_type, sell_reason=reason,
+                   week_date=info.get("week_date", info["day_date"]),
                    day_date=info["day_date"], live_date=info["live_date"], entry_date=entry_date,
                    armed=armed and not sell_type, missing=False,
-                   trail_px=float(bars["Low"].tail(cfg["trailing_low_bars"]).min()))
+                   trail_px=(info.get("sell_prev_low", np.nan) if WEEKLY_PSAR_MODE
+                             else float(bars["Low"].tail(cfg["trailing_low_bars"]).min())))
         (sells if sell_type else keeps).append(rec)
     return sells, keeps
 
@@ -1576,7 +1736,7 @@ def select_backtest_buys(scanned_map, bull_status, holdings, sells, top_n, now):
         found = [r for r in scanned_map.values()
                  if r["account"] == acc and r["is_buy"] and r["code"] not in held
                  and r["day_date"] == latest[r["market"]] and bull_status.get(r["market"], False)]
-        found = sorted(found, key=lambda r: r["mom_pct"], reverse=True)[:slots]
+        found = sorted(found, key=lambda r: (r.get("score", 0), r["mom_pct"]), reverse=True)[:slots]
         # 장중에는 당일 시가가 이미 지났으므로 주식·ETF 신규 매수 알림 보류
         et = now.astimezone(ZoneInfo("America/New_York"))
         us_running = et.weekday() < 5 and 930 <= et.hour * 100 + et.minute < 1615
@@ -1609,7 +1769,8 @@ def dispatch_backtest_alerts(result: dict, allow_duplicate: bool = False) -> tup
                 continue
             key = f"STOP|{x['account']}|{x['code']}|{today}"
         else:
-            key = f"{x['sell_type']}|{x['account']}|{x['code']}|{x['day_date']}"
+            when = x["week_date"] if WEEKLY_PSAR_MODE else x["day_date"]
+            key = f"{x['sell_type']}|{x['account']}|{x['code']}|{when}"
         add(key, f"🔴 매도 [{x['account']}] {x['name']} ({x['code']})\n"
                  f"  {x['sell_reason']}\n  평단 {format_price(x['entry_price'], x['market'])} | "
                  f"현재 {format_price(x['current_price'], x['market'])} ({x['return_pct']:+.2f}%)")
@@ -1632,6 +1793,12 @@ def dispatch_backtest_alerts(result: dict, allow_duplicate: bool = False) -> tup
                 f"{head} [{acc}] {r['name']} ({r['code']}) · {r['day_date']}\n"
                 f"  {how}, {format_price(r['max_limit_price'], r['market'])} 초과 시 포기\n"
                 f"  투자금: 계좌총액의 1/{result['top_n']} | 손절가: 체결가의 92%\n  {r['buy_reason']}")
+
+    for acc, r in result.get("watch", {}).items():
+        add(f"WATCH|{acc}|{r['day_date']}",
+            f"🔎 관심 후보 (전략 매수 신호 아님) [{acc}] {r['name']} ({r['code']}) · {r['day_date']}\n"
+            f"  종가·현재가 {format_price(r['close'], r['market'])} | 20일 수익률 {r['mom_pct']:+.1f}%\n"
+            f"  백테스트하지 않은 완화 조건입니다. 차트를 보고 직접 판단하세요.")
 
     # 14:50에 알린 후보가 종가 기준으로 조건을 벗어난 경우
     for key in list(log):
@@ -1779,7 +1946,12 @@ def execute_full_scan(
     if holdings:
         save_json_file(HOLDINGS_FILE, holdings)
 
+    watch = {}
+    if bt_active(cfg) and WATCH_PICK_ENABLED:
+        watch = select_watch_picks(buy_map, bull_status, holdings, buy_recs, now_dt)
+
     return {
+        "watch": watch,
         "backtest": bt_active(cfg),
         "close_confirmed": {r["code"]: bool(r["is_buy"] and bull_status.get(r["market"], False))
                             for r in buy_map.values()
@@ -1915,7 +2087,7 @@ def run_streamlit_app():
         st.session_state["ocr_draft_df"] = pd.DataFrame(columns=draft_cols)
 
     st.title("📈 PSAR 주도주 단기스윙 실전 알림봇")
-    st.caption("종가 확정 구간 매수 포착 · 장중 칼손절(-8%/-12%) 상시 감시 · 클라우드 잔고 동기화")
+    st.caption("종가 확정 구간 매수 포착 · -8% 손절 점검 알림 · 클라우드 잔고 동기화")
 
     with st.expander("⚙️ 텔레그램 · Gemini API · 클라우드 잔고 백업 설정", expanded=False):
         st.caption("계좌잔고 캡쳐 스캔용 Gemini API Key, 텔레그램 알림, 서버 재부팅 대비 Gist 백업을 설정합니다.")
@@ -1946,8 +2118,9 @@ def run_streamlit_app():
         st.text_input("GitHub Gist ID", key="ui_gist_id", placeholder="예: a1b2c3d4e5f6...")
 
     if BACKTEST_MODE:
-        st.info("백테스트 방식(1D_SWING): 주식·ETF 매수 후보는 14:50에 알립니다(ETF 15:19, 주식 15:25까지). 매도는 확정 일봉 기준, -8% 손절은 즉시 알립니다. "
-                "보유종목에 매수일·평단가를 정확히 입력하고, 판 종목은 삭제하세요.")
+        st.info("기본 주기(1D_SWING): 주봉 PSAR(AF 0.01/0.4) 상향 전환 종목을 매수 후보로 알립니다"
+                "(주식·ETF는 14:50, ETF 15:19·주식 15:25까지). 매도는 -8% 손절, 확정 주봉 PSAR 이탈, "
+                "+25% 후 2주 저가 이탈입니다. 보유종목의 매수일·평단가를 정확히 입력하고, 판 종목은 삭제하세요.")
 
     tab_scan, tab_holdings = st.tabs(["🔍 종목 검색", "💼 보유종목 등록 (스캔 & 확인)"])
 
@@ -1973,7 +2146,10 @@ def run_streamlit_app():
             )
 
         active_cfg = CYCLE_PRESETS[selected_cycle]
-        st.caption(f"📋 **적용 규칙:** {active_cfg['desc']}")
+        if WEEKLY_PSAR_MODE and bt_active(active_cfg):
+            st.caption(f"📋 **적용 규칙:** 주봉 PSAR 상향 전환 · 거래대금 · 시장 20일선 · 가짜상승 점검 {FAKE_FILTER_MIN}/4 이상 · -8% 손절")
+        else:
+            st.caption(f"📋 **적용 규칙:** {active_cfg['desc']}")
         if USE_STOCK_LEADER_FILTER and active_cfg.get("leader_filter"):
             st.caption("🏆 **주식 추가 조건:** 120일선 위 · 252일 고가 90% 이상 · 120일 수익률 상위 10% · 지수 20·60일선 위")
 
@@ -2043,6 +2219,10 @@ def run_streamlit_app():
                     )
 
             result = st.session_state.get("last_scan_result")
+            if result and result.get("watch"):
+                st.markdown("**🔎 관심 후보 (전략 매수 신호 아님 · 백테스트 안 됨)**")
+                for acc, r in result["watch"].items():
+                    st.write(f"[{acc}] {r['name']} ({r['code']}) · {format_price(r['close'], r['market'])} · 신호일 {r['day_date']}")
             if result:
                 bull = result["bull_status"]
                 tg_badge = f"📨 {result.get('tg_info', '')}"
@@ -2080,7 +2260,9 @@ def run_streamlit_app():
                 st.subheader(f"🔴 1순위: 보유 종목 매도 추천 ({len(result['sell_alerts'])}종목)")
                 if not result["sell_alerts"]:
                     st.success(
-                        f"등록된 보유 종목 중 손절(-8%/-12%), 트레일링 익절(+{tr_pct_disp}% 후 {tr_bars_disp}{bar_u_disp} 저가 이탈), PSAR 이탈 종목이 없습니다."
+                        ("등록된 보유 종목 중 손절(-8%), 익절(+25% 후 2주 저가 이탈), 주봉 PSAR 이탈 종목이 없습니다."
+                         if WEEKLY_PSAR_MODE else
+                         f"등록된 보유 종목 중 손절(-8%/-12%), 트레일링 익절(+{tr_pct_disp}% 후 {tr_bars_disp}{bar_u_disp} 저가 이탈), PSAR 이탈 종목이 없습니다.")
                     )
                 else:
                     for s in result["sell_alerts"]:
