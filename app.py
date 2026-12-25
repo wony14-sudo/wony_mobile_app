@@ -86,7 +86,7 @@ LIMIT_ORDER_BUFFER_PCT = 0.015         # 실전 지정가 주문 권장 상한 (
 MAX_CHASE_GAP_PCT = 0.025              # 익일 시가 추격 매수 절대 상한 (+2.5%)
 
 # [주식 주도주 조건] 1D_SWING의 일반계좌 주식에만 적용 (백테스트 검증 전 후보 조건)
-USE_STOCK_LEADER_FILTER = False        # False면 기존 조건으로 되돌림
+USE_STOCK_LEADER_FILTER = True         # [최종확정] True: 주도주 필터 활성화
 LEADER_MA_BARS = 120                   # 종가 > 120일선
 LEADER_HIGH_BARS = 252                 # 252일 고가의
 LEADER_HIGH_RATIO = 0.90               # 90% 이상
@@ -105,10 +105,13 @@ WATCH_IGNORE_MARKET_FILTER = False   # True면 하락장에서도 후보를 냄
 WEEKLY_PSAR_MODE = True
 WEEKLY_PSAR_AF = (0.01, 0.01, 0.40)
 WEEKLY_TRAIL_TRIGGER = 0.25            # +25% 후
-WEEKLY_TRAIL_WEEKS = 2                 # 직전 2주 저가를 주간 종가가 이탈하면 익절
+WEEKLY_TRAIL_WEEKS = 2                 # (weekly_psar_state 내부 호환용)
+TRAIL_MA_BARS = 20                     # [최종확정] 트레일링 익절 기준선: 일봉 20일선 데드크로스
+USE_CLOSE_STOP = True                  # [최종확정] True: 일봉 종가 기준 -8% 손절
+BANNED_KEYWORDS = ("레버리지", "인버스", "2X", "곱버스", "선물인버스", "ETN")  # [최종확정] 제외 키워드
 
 # [가짜 상승 필터] 4개 항목 중 통과해야 하는 최소 개수 (0 = 끔)
-FAKE_FILTER_MIN = 2
+FAKE_FILTER_MIN = 3                    # [최종확정] 4개 중 3개 이상 통과 (과열아님은 가점 항목)
 
 # 백테스팅 검증 주기별 파라미터 프리셋
 CYCLE_PRESETS = {
@@ -523,7 +526,8 @@ def load_general_account_stocks(min_marcap: int) -> pd.DataFrame:
         return df
     etfs = load_pension_account_etfs(0, exclude_lev_inv=False)
     etf_codes = set(etfs["Code"]) if not etfs.empty else set()
-    keep = ~df["Code"].isin(etf_codes) & ~df["Name"].str.upper().str.contains("ETN")
+    banned_mask = df["Name"].str.upper().apply(lambda x: any(kw in x for kw in BANNED_KEYWORDS))
+    keep = ~df["Code"].isin(etf_codes) & ~banned_mask
     return df[keep].reset_index(drop=True)
 
 
@@ -1660,7 +1664,7 @@ def select_watch_picks(buy_map, bull_status, holdings, buy_recs, now):
 
 
 def evaluate_holdings_backtest(holdings, scanned_map, fetch_start, end_date, cfg):
-    """백테스트와 같은 청산 규칙: -8% 손절(즉시) → 트레일링 익절 → PSAR 이탈(다음 시가)"""
+    """최종 확정 백테스트 청산 규칙: 종가 -8% 손절 → +25% 후 20일선 이탈 익절 → 주봉 PSAR 이탈(다음 시가)"""
     sells, keeps = [], []
     for h in holdings:
         account = h["account"]
@@ -1683,24 +1687,33 @@ def evaluate_holdings_backtest(holdings, scanned_map, fetch_start, end_date, cfg
         peak = max(entry, float(since["High"].max())) if len(since) else entry
         h["peak_price"] = peak
         armed = peak / entry - 1 >= (WEEKLY_TRAIL_TRIGGER if WEEKLY_PSAR_MODE else cfg["trailing_trigger_pct"])
+        ma20_val = float(bars["Close"].rolling(TRAIL_MA_BARS).mean().iloc[-1]) if len(bars) >= TRAIL_MA_BARS else np.nan
+        close_px = float(info["close"])
         sell_type = reason = ""
 
-        if info["live_date"] >= entry_date and info["live_low"] <= stop:
-            sell_type = "STOP"
-            reason = f"[손절] 저가가 손절가 {format_price(stop, market)} 이하 → 지금 매도"
-        elif len(since) and float(since["Low"].min()) <= stop:
-            sell_type = "STOP"
-            reason = f"[손절 누락] 매수 후 손절가 {format_price(stop, market)} 이탈 이력 → 즉시 매도 점검"
-        elif WEEKLY_PSAR_MODE:
-            if info.get("week_date", "") >= entry_date and len(since):
-                if armed and info["sell_close"] < info["sell_prev_low"]:
-                    sell_type = "TRAILING"
-                    reason = (f"[익절] +25% 후 주간 종가가 직전 {WEEKLY_TRAIL_WEEKS}주 저가 "
-                              f"{format_price(info['sell_prev_low'], market)} 이탈 → 다음 시가 매도")
-                elif info["sell_close"] < info["sell_psar"]:
-                    sell_type = "PSAR"
-                    reason = f"[주봉 PSAR 이탈] 주간 종가 {format_price(info['sell_close'], market)} → 다음 시가 매도"
-        elif len(since):
+        # 1) 종가 기준 -8% 칼손절 (장중 저가 대신 종가 사용)
+        if USE_CLOSE_STOP:
+            if close_px <= stop:
+                sell_type = "STOP"
+                reason = f"[종가손절(-8%)] 종가 {format_price(close_px, market)} ≤ 손절가 {format_price(stop, market)} → 다음 시가 매도"
+        else:
+            if info["live_date"] >= entry_date and info["live_low"] <= stop:
+                sell_type = "STOP"
+                reason = f"[손절] 저가가 손절가 {format_price(stop, market)} 이하 → 지금 매도"
+            elif len(since) and float(since["Low"].min()) <= stop:
+                sell_type = "STOP"
+                reason = f"[손절 누락] 매수 후 손절가 {format_price(stop, market)} 이탈 이력 → 즉시 매도 점검"
+
+        # 2) 트레일링 익절 (+25% 도달 후 일봉 20일선 하향 이탈)
+        if not sell_type and WEEKLY_PSAR_MODE:
+            if armed and not np.isnan(ma20_val) and close_px < ma20_val:
+                sell_type = "TRAILING"
+                reason = (f"[트레일링 익절] +25% 후 종가({format_price(close_px, market)})가 "
+                          f"{TRAIL_MA_BARS}일선({format_price(ma20_val, market)}) 이탈 → 다음 시가 매도")
+            elif info.get("week_date", "") >= entry_date and len(since) and info["sell_close"] < info["sell_psar"]:
+                sell_type = "PSAR"
+                reason = f"[주봉 PSAR 이탈] 주간 종가 {format_price(info['sell_close'], market)} → 다음 시가 매도"
+        elif not sell_type and len(since):
             if armed and info["close"] < info["prev_low"]:
                 sell_type = "TRAILING"
                 reason = (f"[익절] 최고 {peak / entry - 1:+.1%} 후 종가가 직전 {cfg['trailing_low_bars']}일 "
@@ -1716,7 +1729,7 @@ def evaluate_holdings_backtest(holdings, scanned_map, fetch_start, end_date, cfg
                    week_date=info.get("week_date", info["day_date"]),
                    day_date=info["day_date"], live_date=info["live_date"], entry_date=entry_date,
                    armed=armed and not sell_type, missing=False,
-                   trail_px=(info.get("sell_prev_low", np.nan) if WEEKLY_PSAR_MODE
+                   trail_px=(ma20_val if WEEKLY_PSAR_MODE
                              else float(bars["Low"].tail(cfg["trailing_low_bars"]).min())))
         (sells if sell_type else keeps).append(rec)
     return sells, keeps
@@ -2118,9 +2131,9 @@ def run_streamlit_app():
         st.text_input("GitHub Gist ID", key="ui_gist_id", placeholder="예: a1b2c3d4e5f6...")
 
     if BACKTEST_MODE:
-        st.info("기본 주기(1D_SWING): 주봉 PSAR(AF 0.01/0.4) 상향 전환 종목을 매수 후보로 알립니다"
-                "(주식·ETF는 14:50, ETF 15:19·주식 15:25까지). 매도는 -8% 손절, 확정 주봉 PSAR 이탈, "
-                "+25% 후 2주 저가 이탈입니다. 보유종목의 매수일·평단가를 정확히 입력하고, 판 종목은 삭제하세요.")
+        st.info("기본 주기(1D_SWING): 주봉 PSAR(AF 0.01/0.4) 상향 전환 + 주도주 필터(120일선·신고가 90%·상위 10%) 종목을 매수 후보로 알립니다"
+                "(주식·ETF는 14:50, ETF 15:19·주식 15:25까지). 매도는 종가 기준 -8% 손절, +25% 후 20일선 이탈 익절, 확정 주봉 PSAR 이탈입니다. "
+                "보유종목의 매수일·평단가를 정확히 입력하고, 판 종목은 삭제하세요.")
 
     tab_scan, tab_holdings = st.tabs(["🔍 종목 검색", "💼 보유종목 등록 (스캔 & 확인)"])
 
