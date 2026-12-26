@@ -6,3 +6,8 @@ requests
 beautifulsoup4
 lxml
 pillow
+fastapi
+uvicorn
+```[cite: 6]
+
+*(이렇게 한 파일에 모아두면 Streamlit 앱과 Render 웹훅 서버 모두 문제없이 작동합니다.)*
