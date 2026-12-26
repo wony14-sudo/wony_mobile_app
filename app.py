@@ -28,7 +28,9 @@ KST = timezone(timedelta(hours=9))
 # ==============================================================================
 DEFAULT_TELEGRAM_BOT_TOKEN = ""  # st.secrets 또는 환경변수에 설정
 DEFAULT_TELEGRAM_CHAT_ID = ""  # st.secrets 또는 환경변수에 설정
+DEFAULT_TELEGRAM_REPORT_CHAT_ID = "-5401038625"  # DART 5단계 심층 리포트 전용방
 DEFAULT_GEMINI_API_KEY = ""  # st.secrets 또는 환경변수에 설정
+DEFAULT_OPENDART_API_KEY = ""  # OpenDART API 키 (st.secrets 또는 환경변수에 설정)
 DEFAULT_GITHUB_GIST_TOKEN = ""  # st.secrets 또는 환경변수에 설정
 DEFAULT_GITHUB_GIST_ID = ""  # st.secrets 또는 환경변수에 설정
 
@@ -105,6 +107,8 @@ WATCH_IGNORE_MARKET_FILTER = False   # True면 하락장에서도 후보를 냄
 # [AI 고속 필터] Gemini API 자동 판정 및 [패스] 종목 알림 제외 옵션
 ENABLE_GEMINI_FAST_FILTER = True     # True: 포착 시 뉴스+재무 수집 후 AI 1차 판정 카드 자동 첨부
 SKIP_AI_PASS_ALERTS = True           # True: AI가 [패스]로 판정한 종목은 텔레그램 알림 발송 생략
+ENABLE_DART_5STEP_REPORT = True      # True: [추적 매수] 종목에 한해 OpenDART 1년치 공시 수집 후 5단계 통합 리포트 자동 발송
+DART_CORP_CACHE_FILE = "dart_corp_map_cache.json"
 
 WEEKLY_PSAR_MODE = True
 WEEKLY_PSAR_AF = (0.01, 0.01, 0.40)
@@ -1490,6 +1494,21 @@ def get_telegram_credentials() -> tuple[str, str]:
     return token, chat_id
 
 
+def get_telegram_report_chat_id() -> str:
+    """DART 5단계 리포트 전용 Chat ID 조회 (미설정 시 기존 매수/매도 방으로 대체)"""
+    cid = st.session_state.get("ui_tg_report_chat_id", "").strip()
+    if not cid:
+        cid = os.getenv("TELEGRAM_REPORT_CHAT_ID", "").strip()
+    try:
+        if not cid and "TELEGRAM_REPORT_CHAT_ID" in st.secrets:
+            cid = str(st.secrets["TELEGRAM_REPORT_CHAT_ID"]).strip()
+    except Exception:
+        pass
+    if not cid:
+        cid = DEFAULT_TELEGRAM_REPORT_CHAT_ID.strip()
+    return cid or get_telegram_credentials()[1]
+
+
 @st.cache_data(ttl=21600, show_spinner=False)
 def fetch_stock_analysis_summary(code: str, market: str, marcap_won: float = 0.0) -> dict:
     """텔레그램 복사·분석용 최근 연매출, 영업이익, 시가총액 고속 조회 (네이버 모바일 API)"""
@@ -1646,6 +1665,242 @@ def analyze_with_gemini_fast_filter(r: dict) -> tuple[str, bool]:
     except Exception:
         pass
     return "", False
+
+
+def get_opendart_api_key() -> str:
+    """세션 입력값 -> 환경변수 -> st.secrets -> 기본값 순으로 OpenDART API Key 조회"""
+    key = st.session_state.get("ui_opendart_api_key", "").strip()
+    if not key:
+        key = os.getenv("OPENDART_API_KEY", "").strip() or os.getenv("DART_API_KEY", "").strip()
+    try:
+        if not key and "OPENDART_API_KEY" in st.secrets:
+            key = str(st.secrets["OPENDART_API_KEY"]).strip()
+        if not key and "DART_API_KEY" in st.secrets:
+            key = str(st.secrets["DART_API_KEY"]).strip()
+    except Exception:
+        pass
+    if not key:
+        key = DEFAULT_OPENDART_API_KEY.strip()
+    return key
+
+
+def get_dart_corp_code_map(api_key: str) -> dict:
+    """종목코드(6자리) -> DART 고유번호(8자리) 매핑 딕셔너리 (일일 로컬 캐시)"""
+    import zipfile
+    import xml.etree.ElementTree as ET
+
+    today_tag = get_kst_now().strftime("%Y-%m-%d")
+    if os.path.exists(DART_CORP_CACHE_FILE):
+        try:
+            with open(DART_CORP_CACHE_FILE, "r", encoding="utf-8") as f:
+                cached = json.load(f)
+            if cached.get("date") == today_tag and cached.get("map"):
+                return cached["map"]
+        except Exception:
+            pass
+
+    mapping = {}
+    try:
+        url = f"https://opendart.fss.or.kr/api/corpCode.xml?crtfc_key={api_key}"
+        resp = requests.get(url, timeout=25)
+        if resp.status_code == 200 and resp.content[:2] == b"PK":
+            with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                xml_bytes = zf.read("CORPCODE.xml")
+            root = ET.fromstring(xml_bytes)
+            for item in root.findall("list"):
+                sc = (item.findtext("stock_code") or "").strip()
+                cc = (item.findtext("corp_code") or "").strip()
+                if sc and cc:
+                    mapping[sc] = cc
+            if mapping:
+                with open(DART_CORP_CACHE_FILE, "w", encoding="utf-8") as f:
+                    json.dump({"date": today_tag, "map": mapping}, f, ensure_ascii=False)
+    except Exception:
+        pass
+    return mapping
+
+
+def fetch_dart_1y_deep_context(stock_code: str, api_key: str) -> dict:
+    """
+    OpenDART에서 최근 1년간 핵심 데이터 압축 추출:
+    1) 최근 1년 정기보고서 목록 및 접수번호 (A: 사업·반기·분기)
+    2) 최근 1년 주요사항보고서(오버행: CB/BW/EB/유상증자 등) 공시 목록 (B)
+    3) 최근 사업연도 주요 재무제표 계정 (매출액, 영업이익, 당기순이익, 영업활동현금흐름, 부채총계, 자본총계, 유동부채 등)
+    """
+    ctx = {
+        "regular_reports": [],
+        "overhang_disclosures": [],
+        "financial_summary": [],
+        "corp_code": "",
+    }
+    corp_map = get_dart_corp_code_map(api_key)
+    corp_code = corp_map.get(stock_code, "")
+    if not corp_code:
+        return ctx
+    ctx["corp_code"] = corp_code
+
+    end_dt = get_kst_now()
+    bgn_dt = end_dt - timedelta(days=365)
+    bgn_s = bgn_dt.strftime("%Y%m%d")
+    end_s = end_dt.strftime("%Y%m%d")
+
+    # 1) 최근 1년 정기보고서 (A)
+    try:
+        r_a = requests.get(
+            "https://opendart.fss.or.kr/api/list.json",
+            params={
+                "crtfc_key": api_key,
+                "corp_code": corp_code,
+                "bgn_de": bgn_s,
+                "end_de": end_s,
+                "pblntf_ty": "A",
+                "page_count": 10,
+            },
+            timeout=10,
+        ).json()
+        for row in r_a.get("list", [])[:6]:
+            ctx["regular_reports"].append(
+                f"{row.get('report_nm', '')} (접수일: {row.get('rcept_dt', '')}, rcpNo={row.get('rcept_no', '')})"
+            )
+    except Exception:
+        pass
+
+    # 2) 최근 1년 주요사항보고서 (B) - CB/BW/EB/유상증자/전환가액 조정 등 오버행 탐지
+    try:
+        r_b = requests.get(
+            "https://opendart.fss.or.kr/api/list.json",
+            params={
+                "crtfc_key": api_key,
+                "corp_code": corp_code,
+                "bgn_de": bgn_s,
+                "end_de": end_s,
+                "pblntf_ty": "B",
+                "page_count": 30,
+            },
+            timeout=10,
+        ).json()
+        keywords = ("전환사채", "신주인수권부사채", "교환사채", "유상증자", "무상증자", "주식매수선택권", "전환가액", "자기주식")
+        for row in r_b.get("list", []):
+            nm = str(row.get("report_nm", ""))
+            if any(kw in nm for kw in keywords):
+                ctx["overhang_disclosures"].append(f"{nm} (접수일: {row.get('rcept_dt', '')})")
+    except Exception:
+        pass
+
+    # 3) 재무제표 단일회사 주요계정 (최근 확정 사업연도 -> 없으면 전년도 시도)
+    target_years = [str(end_dt.year - 1), str(end_dt.year - 2)]
+    key_accounts = (
+        "매출액", "영업이익", "당기순이익", "영업활동현금흐름", "영업활동으로인한현금흐름",
+        "자산총계", "부채총계", "자본총계", "유동부채", "단기차입금",
+    )
+    for bsns_year in target_years:
+        try:
+            r_fin = requests.get(
+                "https://opendart.fss.or.kr/api/fnlttSinglAcnt.json",
+                params={
+                    "crtfc_key": api_key,
+                    "corp_code": corp_code,
+                    "bsns_year": bsns_year,
+                    "reprt_code": "11011",  # 사업보고서
+                },
+                timeout=10,
+            ).json()
+            if r_fin.get("status") == "000" and r_fin.get("list"):
+                seen = set()
+                # 연결재무제표(CFS) 우선
+                items = sorted(r_fin["list"], key=lambda x: 0 if x.get("fs_div") == "CFS" else 1)
+                for row in items:
+                    acct = str(row.get("account_nm", "")).strip()
+                    if any(ka in acct for ka in key_accounts) and acct not in seen:
+                        seen.add(acct)
+                        th = row.get("thstrm_amount", "-")
+                        fr = row.get("frmtrm_amount", "-")
+                        ctx["financial_summary"].append(
+                            f"[{bsns_year} 사업보고서/{row.get('fs_div', '')}] {acct}: 당기 {th}원 / 전기 {fr}원"
+                        )
+                if ctx["financial_summary"]:
+                    break
+        except Exception:
+            continue
+
+    return ctx
+
+
+def analyze_with_gemini_5step_dart_report(r: dict) -> str:
+    """
+    [방법 B: 100% 완전 자동화]
+    [추적 매수] 판정 종목에 대해 OpenDART 1년치 핵심 공시/재무를 수집하고
+    Gemini API로 '전문가용 5단계 통합 리포트'를 생성해 반환
+    """
+    if not ENABLE_DART_5STEP_REPORT:
+        return ""
+    market = r.get("market", "KOSPI")
+    if market in ("ETF", "CRYPTO") or market.startswith("US"):
+        return ""
+
+    gemini_key = get_gemini_api_key()
+    dart_key = get_opendart_api_key()
+    if not gemini_key or not dart_key:
+        return ""
+
+    code = r.get("code", "")
+    name = r.get("name", "")
+    marcap = float(r.get("marcap", 0.0) or 0.0)
+    marcap_str = f"{marcap / 1e8:,.0f}억" if marcap > 0 else "정보없음"
+    news_list = fetch_latest_news_titles(code, market, max_items=5)
+    news_text = "\n".join(f"- {t}" for t in news_list) if news_list else "최근 뉴스 없음"
+
+    dart_ctx = fetch_dart_1y_deep_context(code, dart_key)
+    reg_txt = "\n".join(f"- {x}" for x in dart_ctx["regular_reports"]) or "최근 1년 정기보고서 조회 결과 없음"
+    oh_txt = "\n".join(f"- {x}" for x in dart_ctx["overhang_disclosures"]) or "최근 1년 CB/BW/EB/유상증자 등 주요사항보고서 없음"
+    fin_txt = "\n".join(f"- {x}" for x in dart_ctx["financial_summary"]) or "재무제표 주요계정 조회 결과 없음"
+
+    prompt = f"""
+당신은 기관 투자자 소속 시니어 펀더멘털 애널리스트입니다.
+아래 OpenDART에서 직접 수집한 최근 1년 공시·재무 데이터와 뉴스만을 근거로,
+텔레그램에서 읽기 좋은 **[{name}({code}) 5단계 심층 검증 통합 리포트]**를 작성하세요.
+제공된 데이터에 없는 내용은 절대 지어내지 말고 "추가 확인 필요"로 표기하세요.
+
+[기본 정보]
+- 종목명: {name} ({code} / {market}) / 시가총액: {marcap_str}
+- 포착 사유: {r.get('buy_reason', '')}
+
+[최근 1년 정기보고서(사업·반기·분기)]
+{reg_txt}
+
+[최근 1년 재무제표 주요계정]
+{fin_txt}
+
+[최근 1년 오버행·희석 관련 주요사항보고서(CB/BW/EB/유상증자 등)]
+{oh_txt}
+
+[최근 뉴스 제목]
+{news_text}
+
+[출력 양식 (각 단계 간결하고 핵심만)]
+📑 [{name} 5단계 DART 심층 검증 리포트]
+1️⃣ 사업 모델 & 모멘텀: 뉴스·포착 사유 기반 핵심 재료 1~2줄 요약
+2️⃣ 실적의 질(Quality): 당기 vs 전기 매출·영업이익·순이익 추이 및 일회성 여부 점검
+3️⃣ 오버행·재무 지뢰: CB/BW/EB/유상증자 공시 유무 및 희석 리스크 평가
+4️⃣ 현금흐름 & 부채 안정성: 영업활동현금흐름 vs 당기순이익, 부채비율·단기차입금 리스크
+5️⃣ 최종 투자 결론: [최종 매수 승인 / 비중 축소 / 보류·탈락] 중 하나 선택 + 핵심 리스크 2가지
+""".strip()
+
+    for model_name in ("gemini-2.5-flash", "gemini-2.5-pro"):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gemini_key}"
+        payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.1},
+        }
+        try:
+            resp = requests.post(url, json=payload, timeout=(10, 45))
+            if resp.status_code == 200:
+                cands = resp.json().get("candidates", [])
+                if cands:
+                    return cands[0]["content"]["parts"][0]["text"].strip()
+        except Exception:
+            continue
+    return ""
 
 
 def send_telegram_text(text_msg: str, token: str = "", chat_id: str = "") -> tuple[bool, str]:
@@ -1984,6 +2239,14 @@ def dispatch_backtest_alerts(result: dict, allow_duplicate: bool = False) -> tup
             footer = format_analysis_footer(r)
             if ai_card:
                 footer += f"\n{ai_card}"
+                if "추적 매수" in ai_card and result.get("enable_dart_5step", ENABLE_DART_5STEP_REPORT):
+                    dart_report = analyze_with_gemini_5step_dart_report(r)
+                    if dart_report:
+                        report_chat_id = get_telegram_report_chat_id()
+                        send_telegram_text(
+                            f"📊 [DART 5단계 심층 검증] {r['name']} ({r['code']})\n\n{dart_report}",
+                            chat_id=report_chat_id,
+                        )
             analysis_footers.append(footer)
 
     for acc, r in result.get("watch", {}).items():
@@ -2276,6 +2539,14 @@ def dispatch_telegram_if_signals(result: dict, allow_duplicate: bool = False) ->
             footer = format_analysis_footer(r)
             if ai_card:
                 footer += f"\n{ai_card}"
+                if "추적 매수" in ai_card and result.get("enable_dart_5step", ENABLE_DART_5STEP_REPORT):
+                    dart_report = analyze_with_gemini_5step_dart_report(r)
+                    if dart_report:
+                        report_chat_id = get_telegram_report_chat_id()
+                        send_telegram_text(
+                            f"📊 [DART 5단계 심층 검증] {r['name']} ({r['code']})\n\n{dart_report}",
+                            chat_id=report_chat_id,
+                        )
             analysis_footers.append(footer)
         kept_buys[acc] = acc_kept
         if acc_kept:
@@ -2326,6 +2597,7 @@ def run_streamlit_app():
 
     st.session_state.setdefault("ui_tg_token", DEFAULT_TELEGRAM_BOT_TOKEN)
     st.session_state.setdefault("ui_tg_chat_id", DEFAULT_TELEGRAM_CHAT_ID)
+    st.session_state.setdefault("ui_tg_report_chat_id", DEFAULT_TELEGRAM_REPORT_CHAT_ID)
     st.session_state.setdefault("ui_gist_token", DEFAULT_GITHUB_GIST_TOKEN)
     st.session_state.setdefault("ui_gist_id", DEFAULT_GITHUB_GIST_ID)
     if "ui_gemini_api_key" not in st.session_state:
@@ -2341,14 +2613,25 @@ def run_streamlit_app():
     with st.expander("⚙️ 텔레그램 · Gemini API · 클라우드 잔고 백업 설정", expanded=False):
         st.caption("계좌잔고 캡쳐 스캔용 Gemini API Key, 텔레그램 알림, 서버 재부팅 대비 Gist 백업을 설정합니다.")
         st.text_input(
-            "Gemini API Key (계좌잔고 캡쳐 AI 추출용)",
+            "Gemini API Key (계좌잔고 캡쳐 · AI 고속 필터 · 5단계 리포트용)",
             type="password",
             key="ui_gemini_api_key",
             placeholder="AIzaSy... (Google AI Studio에서 발급)",
         )
+        st.text_input(
+            "OpenDART API Key (추적 매수 종목 1년치 공시 5단계 심층 검증용)",
+            type="password",
+            key="ui_opendart_api_key",
+            placeholder="opendart.fss.or.kr 무료 발급 키",
+        )
         st.divider()
         tg_t_in = st.text_input("Telegram Bot Token", type="password", key="ui_tg_token")
-        tg_c_in = st.text_input("Telegram Chat ID", key="ui_tg_chat_id")
+        tg_c_in = st.text_input("Telegram Chat ID (매수·매도 알림방)", key="ui_tg_chat_id")
+        tg_rc_in = st.text_input(
+            "Telegram Report Chat ID (DART 5단계 리포트 전용방)",
+            key="ui_tg_report_chat_id",
+            placeholder="예: -5401038625 (비워두면 기존 방으로 발송)",
+        )
         if st.button("📨 텔레그램 연결 테스트 발송", use_container_width=True):
             now_str = get_kst_now().strftime("%Y-%m-%d %H:%M:%S")
             test_ok, test_msg = send_telegram_text(
@@ -2417,6 +2700,7 @@ def run_streamlit_app():
             intra_stop = st.toggle("🛡️ 장중 칼손절(-8% / -12%) 감지", value=INTRADAY_HARD_STOP)
             allow_dup = st.toggle("🔁 이미 알림 보낸 종목 재발송", value=False)
             skip_ai_pass = st.toggle("🚫 AI [패스] 판정 종목 알림 제외", value=SKIP_AI_PASS_ALERTS)
+            enable_dart_5step = st.toggle("📑 [추적 매수] DART 5단계 심층 리포트 자동 발송", value=ENABLE_DART_5STEP_REPORT)
 
         @st.fragment
         def scanner_fragment():
@@ -2458,6 +2742,7 @@ def run_streamlit_app():
                         progress_callback=lambda p: prog_bar.progress(p),
                     )
                     scan_res["skip_ai_pass"] = skip_ai_pass
+                    scan_res["enable_dart_5step"] = enable_dart_5step
                     tg_sent, tg_info = dispatch_telegram_if_signals(scan_res, allow_duplicate=allow_dup)
                     scan_res["tg_sent"] = tg_sent
                     scan_res["tg_info"] = tg_info
