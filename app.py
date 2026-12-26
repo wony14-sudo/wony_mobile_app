@@ -1847,6 +1847,16 @@ def analyze_with_gemini_5step_dart_report(r: dict) -> str:
     name = r.get("name", "")
     marcap = float(r.get("marcap", 0.0) or 0.0)
     marcap_str = f"{marcap / 1e8:,.0f}억" if marcap > 0 else "정보없음"
+    close_px = float(r.get("close", 0.0) or 0.0)
+    stop_px = float(r.get("stop_loss_price", close_px * 0.92) or 0.0)
+    limit_px = float(r.get("max_limit_price", close_px * 1.025) or 0.0)
+    psar_px = float(r.get("psar", 0.0) or 0.0)
+    ma_px = float(r.get("ma_trend", 0.0) or 0.0)
+    vol_mult = r.get("vol_mult", "-")
+    t_val_eok = r.get("trading_val_eok", "-")
+    pct_high = r.get("pct_high", "-")
+    mom_pct = r.get("mom_pct", "-")
+    rsi14 = r.get("rsi14", "-")
     news_list = fetch_latest_news_titles(code, market, max_items=5)
     news_text = "\n".join(f"- {t}" for t in news_list) if news_list else "최근 뉴스 없음"
 
@@ -1856,13 +1866,16 @@ def analyze_with_gemini_5step_dart_report(r: dict) -> str:
     fin_txt = "\n".join(f"- {x}" for x in dart_ctx["financial_summary"]) or "재무제표 주요계정 조회 결과 없음"
 
     prompt = f"""
-당신은 기관 투자자 소속 시니어 펀더멘털 애널리스트입니다.
-아래 OpenDART에서 직접 수집한 최근 1년 공시·재무 데이터와 뉴스만을 근거로,
-텔레그램에서 읽기 좋은 **[{name}({code}) 5단계 심층 검증 통합 리포트]**를 작성하세요.
+당신은 기관 투자자 소속 시니어 트레이딩 & 펀더멘털 애널리스트입니다.
+아래 OpenDART 최근 1년 공시·재무 데이터, 뉴스, 실시간 수급·가격 지표만을 근거로,
+텔레그램에서 **빠르게 의사결정(진입 vs 패스)**할 수 있는 **[{name}({code}) 심층 검증 리포트]**를 작성하세요.
 제공된 데이터에 없는 내용은 절대 지어내지 말고 "추가 확인 필요"로 표기하세요.
 
-[기본 정보]
+[기본 및 수급·가격 지표]
 - 종목명: {name} ({code} / {market}) / 시가총액: {marcap_str}
+- 현재 기준가: {format_price(close_px, market)} / 매수 상한가: {format_price(limit_px, market)} / 손절가(-8%): {format_price(stop_px, market)}
+- 추세 지지선: Wilder PSAR {format_price(psar_px, market)} / 추세 이평선 {format_price(ma_px, market)}
+- 수급·탄력: 거래량 배수 {vol_mult}배 / 거래대금 {t_val_eok}억 / 고가대비 {pct_high}% / 모멘텀 {mom_pct}% / RSI(14) {rsi14}
 - 포착 사유: {r.get('buy_reason', '')}
 
 [최근 1년 정기보고서(사업·반기·분기)]
@@ -1877,13 +1890,22 @@ def analyze_with_gemini_5step_dart_report(r: dict) -> str:
 [최근 뉴스 제목]
 {news_text}
 
-[출력 양식 (각 단계 간결하고 핵심만)]
-📑 [{name} 5단계 DART 심층 검증 리포트]
-1️⃣ 사업 모델 & 모멘텀: 뉴스·포착 사유 기반 핵심 재료 1~2줄 요약
-2️⃣ 실적의 질(Quality): 당기 vs 전기 매출·영업이익·순이익 추이 및 일회성 여부 점검
-3️⃣ 오버행·재무 지뢰: CB/BW/EB/유상증자 공시 유무 및 희석 리스크 평가
-4️⃣ 현금흐름 & 부채 안정성: 영업활동현금흐름 vs 당기순이익, 부채비율·단기차입금 리스크
-5️⃣ 최종 투자 결론: [최종 매수 승인 / 비중 축소 / 보류·탈락] 중 하나 선택 + 핵심 리스크 2가지
+[출력 양식 (핵심만 간결·명확하게)]
+📑 [{name} ({code}) 심층 검증 리포트]
+① 왜 지금 움직였는가 (재료의 질)
+- 핵심 재료: 뉴스·포착 사유 기반 상승 트리거 1줄
+- 재료 등급: [실적/수주/구조적 성장 / 정책·테마 / 단순 급등·불명확] (일회성 여부 및 시가총액 대비 파급력 평가)
+
+② 진짜 돈이 붙는가 (수급·지속성)
+- 수급 강도: 거래량({vol_mult}배)·거래대금({t_val_eok}억)·고가대비 위치({pct_high}%)·RSI({rsi14}) 기준 '진짜 자금 유입 vs 가짜 반등' 판정
+- 실적·재무 뒷받침: 당기 vs 전기 매출·영업이익·영업활동현금흐름 추이 (지속 가능성)
+- 오버행·지뢰 점검: 최근 1년 CB/BW/EB/유상증자 공시 유무 및 희석 리스크
+
+③ 진입 vs 패스 판정 (손익비·무효화 조건)
+- 최종 결론: [즉시 추적 매수 / 눌림목 대기 / 패스]
+- 기준가·손절가: 기준가 {format_price(close_px, market)} / 매수 상한 {format_price(limit_px, market)} / 칼손절 {format_price(stop_px, market)} (-8%)
+- 무효화 조건(즉시 폐기 기준): 어떤 가격·재료 훼손 시 이 아이디어가 깨지는지 1줄 명시
+- 핵심 리스크 2가지: 진입 전 반드시 경계할 점
 """.strip()
 
     for model_name in ("gemini-2.5-flash", "gemini-2.5-pro"):
