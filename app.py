@@ -102,6 +102,10 @@ WATCH_PICK_ENABLED = True
 WATCH_IGNORE_MARKET_FILTER = False   # True면 하락장에서도 후보를 냄
 
 # [기본 전략] 주봉 PSAR 상향 전환 (AF 시작 0.01, 증가 0.01, 최대 0.4)
+# [AI 고속 필터] Gemini API 자동 판정 및 [패스] 종목 알림 제외 옵션
+ENABLE_GEMINI_FAST_FILTER = True     # True: 포착 시 뉴스+재무 수집 후 AI 1차 판정 카드 자동 첨부
+SKIP_AI_PASS_ALERTS = True           # True: AI가 [패스]로 판정한 종목은 텔레그램 알림 발송 생략
+
 WEEKLY_PSAR_MODE = True
 WEEKLY_PSAR_AF = (0.01, 0.01, 0.40)
 WEEKLY_TRAIL_TRIGGER = 0.25            # +25% 후
@@ -1560,6 +1564,90 @@ def format_analysis_footer(r: dict) -> str:
     )
 
 
+def fetch_latest_news_titles(code: str, market: str, max_items: int = 5) -> list[str]:
+    """네이버 금융에서 종목의 최근 뉴스 제목 고속 수집"""
+    if market in ("ETF", "CRYPTO") or market.startswith("US"):
+        return []
+    titles = []
+    try:
+        url = f"https://m.stock.naver.com/api/news/stock/{code}?pageSize={max_items}&page=1"
+        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=4)
+        if r.status_code == 200:
+            for item in r.json():
+                for art in item.get("items", []):
+                    t = art.get("title", "").replace("&quot;", '"').replace("&amp;", "&").strip()
+                    if t:
+                        titles.append(t)
+                    if len(titles) >= max_items:
+                        return titles
+    except Exception:
+        pass
+    return titles
+
+
+def analyze_with_gemini_fast_filter(r: dict) -> tuple[str, bool]:
+    """
+    Gemini API로 알림봇 포착 종목 고속 필터링 카드 생성
+    반환: (ai_card_text, is_pass)
+    """
+    if not ENABLE_GEMINI_FAST_FILTER:
+        return "", False
+
+    api_key = get_gemini_api_key()
+    if not api_key:
+        return "", False
+
+    name = r.get("name", "")
+    code = r.get("code", "")
+    market = r.get("market", "KOSPI")
+    marcap = float(r.get("marcap", 0.0) or 0.0)
+    reason = str(r.get("buy_reason", "")).strip()
+
+    fin = fetch_stock_analysis_summary(code, market, marcap)
+    news_list = fetch_latest_news_titles(code, market, max_items=5)
+    news_text = "\n".join(f"- {t}" for t in news_list) if news_list else "최근 뉴스 없음"
+
+    prompt = f"""
+당신은 헤지펀드 트레이딩 데스크의 '고속 이벤트 필터 애널리스트'입니다.
+아래 알림봇 포착 종목 데이터를 보고 **텔레그램에서 5초 만에 읽을 수 있는 짧은 의사결정 카드**를 작성하세요.
+
+[종목 데이터]
+- 종목명: {name} ({code} / {market})
+- 포착 사유: {reason}
+- 최근 연매출: {fin['revenue']} / 최근 영업이익: {fin['op_profit']} / 시가총액: {fin['marcap']}
+- 최근 뉴스 제목:
+{news_text}
+
+[작성 규칙]
+1. 인사말 없이 아래 양식만 깔끔하게 출력하세요.
+2. 확실하지 않은 정보는 절대 지어내지 말고 "추가 확인 필요"로 적으세요.
+3. 적자 지속·테마성 급등·오버행 우려가 크면 과감히 [패스]로 판정하세요.
+
+[출력 양식]
+🤖 AI 1차 판정: [추적 매수 / 눌림목 대기 / 관망 / 패스] (이유 1줄)
+• 체력 진단: 매출·영업이익 대비 시가총액 적정성 1줄
+• 재료/리스크: 뉴스 기반 호재 지속성 및 주의할 리스크 1줄
+• 다음 액션: [노트북 심층 분석 GO / 보류 / 패스]
+""".strip()
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.2},
+    }
+    try:
+        resp = requests.post(url, json=payload, timeout=(10, 30))
+        if resp.status_code == 200:
+            cands = resp.json().get("candidates", [])
+            if cands:
+                card_text = cands[0]["content"]["parts"][0]["text"].strip()
+                is_pass = bool(re.search(r"AI\s*1차\s*판정\s*:\s*\[\s*패스\s*\]", card_text))
+                return card_text, is_pass
+    except Exception:
+        pass
+    return "", False
+
+
 def send_telegram_text(text_msg: str, token: str = "", chat_id: str = "") -> tuple[bool, str]:
     """텔레그램 봇 API 메시지 발송"""
     if not token or not chat_id:
@@ -1871,31 +1959,50 @@ def dispatch_backtest_alerts(result: dict, allow_duplicate: bool = False) -> tup
                 f"💰 익절 감시 시작 (아직 매도 아님) {x['name']} {x['return_pct']:+.2f}%\n"
                 f"  종가가 {format_price(x['trail_px'], x['market'])} 아래면 익절 신호 (기준가는 매일 변동)")
     analysis_footers = []
+    skipped_pass_keys = []
+    skip_pass = result.get("skip_ai_pass", SKIP_AI_PASS_ALERTS)
 
     for acc, items in result["buy_recs"].items():
         for r in items:
             pre = r.get("preview", False)
+            b_key = f"{'PRE' if pre else 'BUY'}|{acc}|{r['code']}|{r['day_date']}"
+            if not allow_duplicate and b_key in log:
+                continue
+            ai_card, is_pass = analyze_with_gemini_fast_filter(r)
+            if skip_pass and is_pass:
+                skipped_pass_keys.append(b_key)
+                continue
             head = ("🟡 14:50 매수 후보 (종가 확정 전)" if pre else
                     "🟢 확정 매수 신호")
             how = (f"오늘 종가 또는 다음 시가 매수 (현재 {format_price(r['close'], r['market'])})" if pre
                    else "다음 미국 개장 시가 매수" if acc == "미국계좌"
                    else "다음 시가 매수 (코인은 지금)")
-            b_key = f"{'PRE' if pre else 'BUY'}|{acc}|{r['code']}|{r['day_date']}"
             add(b_key,
                 f"{head} [{acc}] {r['name']} ({r['code']}) · {r['day_date']}\n"
                 f"  {how}, {format_price(r['max_limit_price'], r['market'])} 초과 시 포기\n"
                 f"  투자금: 계좌총액의 1/{result['top_n']} | 손절가: 체결가의 92%\n  {r['buy_reason']}")
-            if allow_duplicate or b_key not in log:
-                analysis_footers.append(format_analysis_footer(r))
+            footer = format_analysis_footer(r)
+            if ai_card:
+                footer += f"\n{ai_card}"
+            analysis_footers.append(footer)
 
     for acc, r in result.get("watch", {}).items():
         w_key = f"WATCH|{acc}|{r['day_date']}"
+        if not allow_duplicate and w_key in log:
+            continue
+        r_watch = {**r, "buy_reason": "관심 후보(완화 조건)"}
+        ai_card, is_pass = analyze_with_gemini_fast_filter(r_watch)
+        if skip_pass and is_pass:
+            skipped_pass_keys.append(w_key)
+            continue
         add(w_key,
             f"🔎 관심 후보 (전략 매수 신호 아님) [{acc}] {r['name']} ({r['code']}) · {r['day_date']}\n"
             f"  종가·현재가 {format_price(r['close'], r['market'])} | 20일 수익률 {r['mom_pct']:+.1f}%\n"
             f"  백테스트하지 않은 완화 조건입니다. 차트를 보고 직접 판단하세요.")
-        if allow_duplicate or w_key not in log:
-            analysis_footers.append(format_analysis_footer({**r, "buy_reason": "관심 후보(완화 조건)"}))
+        footer = format_analysis_footer(r_watch)
+        if ai_card:
+            footer += f"\n{ai_card}"
+        analysis_footers.append(footer)
 
     # 14:50에 알린 후보가 종가 기준으로 조건을 벗어난 경우
     for key in list(log):
@@ -1904,7 +2011,13 @@ def dispatch_backtest_alerts(result: dict, allow_duplicate: bool = False) -> tup
             add(f"GONE|{parts[2]}|{today}",
                 f"⚪ 신호 소멸 [{parts[1]}] {parts[2]}: 종가 기준 조건 미충족 (백테스트라면 매수하지 않음)")
 
+    if skipped_pass_keys:
+        log.update({k: today for k in skipped_pass_keys})
+        save_json_file(SENT_LOG_FILE, {"bt": log})
+
     if not lines:
+        if skipped_pass_keys:
+            return False, f"AI [패스] 판정으로 {len(skipped_pass_keys)}건 알림 생략됨"
         return False, "새로 보낼 신호가 없습니다."
     full_msg = f"🚨 PSAR 알림 ({result['timestamp']} KST)\n\n" + "\n\n".join(lines)
     if analysis_footers:
@@ -2143,25 +2256,48 @@ def dispatch_telegram_if_signals(result: dict, allow_duplicate: bool = False) ->
                 f"  - 선정 사유: {s['sell_reason']}"
             )
 
-    # 2. 계좌별 확정 신규 매수 추천
+    # 2. 계좌별 확정 신규 매수 추천 (AI 1차 필터 적용)
+    skip_pass = result.get("skip_ai_pass", SKIP_AI_PASS_ALERTS)
+    analysis_footers = []
+    skipped_pass_keys = []
+    kept_buys = {"일반계좌": [], "연금계좌": [], "업비트계좌": [], "미국계좌": []}
+
     for acc in ["일반계좌", "연금계좌", "업비트계좌", "미국계좌"]:
         items = new_buys[acc]
         if not items:
             continue
-        lines.append(f"\n🟢 [{acc} 신규 매수] ({len(items)}종목 | 1종목당 계좌총자산의 {slot_weight_pct}% 배분)")
-        for _, r in items:
-            lines.append(
-                f"• {r['name']} ({r['code']} | {r['market']})\n"
-                f"  - 현재 기준가: {format_price(r['close'], r['market'])} | 매수 상한가: {format_price(r['limit_rec_price'], r['market'])}\n"
-                f"  - 손절가(-8%): {format_price(r['stop_loss_price'], r['market'])}\n"
-                f"  - 선정 사유: {r['buy_reason']}"
-            )
+        acc_kept = []
+        for key, r in items:
+            ai_card, is_pass = analyze_with_gemini_fast_filter(r)
+            if skip_pass and is_pass:
+                skipped_pass_keys.append(key)
+                continue
+            acc_kept.append((key, r))
+            footer = format_analysis_footer(r)
+            if ai_card:
+                footer += f"\n{ai_card}"
+            analysis_footers.append(footer)
+        kept_buys[acc] = acc_kept
+        if acc_kept:
+            lines.append(f"\n🟢 [{acc} 신규 매수] ({len(acc_kept)}종목 | 1종목당 계좌총자산의 {slot_weight_pct}% 배분)")
+            for _, r in acc_kept:
+                lines.append(
+                    f"• {r['name']} ({r['code']} | {r['market']})\n"
+                    f"  - 현재 기준가: {format_price(r['close'], r['market'])} | 매수 상한가: {format_price(r['limit_rec_price'], r['market'])}\n"
+                    f"  - 손절가(-8%): {format_price(r['stop_loss_price'], r['market'])}\n"
+                    f"  - 선정 사유: {r['buy_reason']}"
+                )
 
-    analysis_footers = [
-        format_analysis_footer(r)
-        for acc in ["일반계좌", "연금계좌", "업비트계좌", "미국계좌"]
-        for _, r in new_buys[acc]
-    ]
+    if skipped_pass_keys:
+        for key in skipped_pass_keys:
+            today_sent_keys.add(key)
+        sent_log = {today_str: sorted(list(today_sent_keys))}
+        save_json_file(SENT_LOG_FILE, sent_log)
+
+    if not new_sells and sum(len(v) for v in kept_buys.values()) == 0:
+        return False, f"AI [패스] 판정으로 {len(skipped_pass_keys)}건 알림 생략됨"
+
+    new_buys = kept_buys
     if analysis_footers:
         lines.append("")
         lines.extend(analysis_footers)
@@ -2280,6 +2416,7 @@ def run_streamlit_app():
         with c_opt2:
             intra_stop = st.toggle("🛡️ 장중 칼손절(-8% / -12%) 감지", value=INTRADAY_HARD_STOP)
             allow_dup = st.toggle("🔁 이미 알림 보낸 종목 재발송", value=False)
+            skip_ai_pass = st.toggle("🚫 AI [패스] 판정 종목 알림 제외", value=SKIP_AI_PASS_ALERTS)
 
         @st.fragment
         def scanner_fragment():
@@ -2320,10 +2457,12 @@ def run_streamlit_app():
                         is_manual_scan=manual_clicked,
                         progress_callback=lambda p: prog_bar.progress(p),
                     )
+                    scan_res["skip_ai_pass"] = skip_ai_pass
                     tg_sent, tg_info = dispatch_telegram_if_signals(scan_res, allow_duplicate=allow_dup)
                     scan_res["tg_sent"] = tg_sent
                     scan_res["tg_info"] = tg_info
                     scan_res["run_mode"] = run_mode_label
+                    scan_res["skip_ai_pass"] = skip_ai_pass
                     st.session_state["last_scan_result"] = scan_res
                     status_box.update(
                         label=f"✅ {run_mode_label} 완료 ({scan_res['elapsed']}초 | 조회율 {scan_res['scan_coverage_pct']}%) | {tg_info}",
