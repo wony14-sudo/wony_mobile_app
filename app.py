@@ -1313,7 +1313,8 @@ def evaluate_composite_screener(daily_df: pd.DataFrame, market: str, cfg: dict) 
 
 
 def _worker_scan_ticker(task: tuple):
-    code, name, market, account, fetch_start, end_date, cfg = task
+    code, name, market, account, fetch_start, end_date, cfg = task[:7]
+    marcap = task[7] if len(task) > 7 else 0.0
     for attempt in range(2):
         try:
             if market == "CRYPTO":
@@ -1357,6 +1358,7 @@ def _worker_scan_ticker(task: tuple):
             res["name"] = name
             res["market"] = market
             res["account"] = account
+            res["marcap"] = marcap
             return res
         except Exception:
             if attempt == 0:
@@ -1482,6 +1484,80 @@ def get_telegram_credentials() -> tuple[str, str]:
     if not chat_id:
         chat_id = DEFAULT_TELEGRAM_CHAT_ID
     return token, chat_id
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def fetch_stock_analysis_summary(code: str, market: str, marcap_won: float = 0.0) -> dict:
+    """텔레그램 복사·분석용 최근 연매출, 영업이익, 시가총액 고속 조회 (네이버 모바일 API)"""
+    out = {"revenue": "정보없음", "op_profit": "정보없음", "marcap": "정보없음"}
+    if market in ("ETF", "CRYPTO") or market.startswith("US"):
+        return {"revenue": "해당없음", "op_profit": "해당없음", "marcap": "해당없음"}
+
+    # 시가총액 포맷팅 (스캔 시 받아온 Marcap 우선 사용)
+    if marcap_won and np.isfinite(marcap_won) and marcap_won > 0:
+        out["marcap"] = f"{marcap_won / 1e8:,.0f}억"
+
+    headers = {"User-Agent": "Mozilla/5.0"}
+    # 1) 시가총액 미전달 시 basic API에서 보완
+    if out["marcap"] == "정보없음":
+        try:
+            r_basic = requests.get(
+                f"https://m.stock.naver.com/api/stock/{code}/basic",
+                headers=headers,
+                timeout=4,
+            )
+            if r_basic.status_code == 200:
+                mv = r_basic.json().get("marketValue", "")
+                if mv:
+                    out["marcap"] = f"{mv}억" if not str(mv).endswith("억") else str(mv)
+        except Exception:
+            pass
+
+    # 2) 최근 연간 매출액 / 영업이익 조회 (finance/annual)
+    try:
+        r_fin = requests.get(
+            f"https://m.stock.naver.com/api/stock/{code}/finance/annual",
+            headers=headers,
+            timeout=4,
+        )
+        if r_fin.status_code == 200:
+            fi = r_fin.json().get("financeInfo", {})
+            rows = fi.get("rowList", [])
+            tr_cols = [c["key"] for c in fi.get("trTitleList", []) if c.get("isConsensus") != "Y"]
+            if rows and tr_cols:
+                latest_key = tr_cols[-1]
+                for row in rows:
+                    title = str(row.get("title", "")).strip()
+                    val = row.get("columns", {}).get(latest_key, {}).get("value", "")
+                    if val and val != "-":
+                        if "매출액" in title and out["revenue"] == "정보없음":
+                            out["revenue"] = f"{val}억"
+                        elif "영업이익" in title and "률" not in title and out["op_profit"] == "정보없음":
+                            out["op_profit"] = f"{val}억"
+    except Exception:
+        pass
+
+    return out
+
+
+def format_analysis_footer(r: dict) -> str:
+    """제미나이 노트북 복사·분석용 1줄 요약 텍스트 생성"""
+    market = r.get("market", "KOSPI")
+    code = r.get("code", "")
+    name = r.get("name", "")
+    marcap = float(r.get("marcap", 0.0) or 0.0)
+    reason = str(r.get("buy_reason", "")).strip() or "PSAR 조건 포착"
+
+    # 포착 사유가 너무 길면 핵심만 한 줄로 축약
+    if len(reason) > 48:
+        reason = reason.split("|")[0].strip()
+
+    fin = fetch_stock_analysis_summary(code, market, marcap)
+    return (
+        f"[종목명: {name}] / [포착 사유: {reason}] / "
+        f"[최근 연매출: {fin['revenue']}] / [최근 영업이익: {fin['op_profit']}] / "
+        f"[시가총액: {fin['marcap']}]"
+    )
 
 
 def send_telegram_text(text_msg: str, token: str = "", chat_id: str = "") -> tuple[bool, str]:
@@ -1794,6 +1870,8 @@ def dispatch_backtest_alerts(result: dict, allow_duplicate: bool = False) -> tup
             add(f"ARM|{x['account']}|{x['code']}|{x['entry_date']}",
                 f"💰 익절 감시 시작 (아직 매도 아님) {x['name']} {x['return_pct']:+.2f}%\n"
                 f"  종가가 {format_price(x['trail_px'], x['market'])} 아래면 익절 신호 (기준가는 매일 변동)")
+    analysis_footers = []
+
     for acc, items in result["buy_recs"].items():
         for r in items:
             pre = r.get("preview", False)
@@ -1802,16 +1880,22 @@ def dispatch_backtest_alerts(result: dict, allow_duplicate: bool = False) -> tup
             how = (f"오늘 종가 또는 다음 시가 매수 (현재 {format_price(r['close'], r['market'])})" if pre
                    else "다음 미국 개장 시가 매수" if acc == "미국계좌"
                    else "다음 시가 매수 (코인은 지금)")
-            add(f"{'PRE' if pre else 'BUY'}|{acc}|{r['code']}|{r['day_date']}",
+            b_key = f"{'PRE' if pre else 'BUY'}|{acc}|{r['code']}|{r['day_date']}"
+            add(b_key,
                 f"{head} [{acc}] {r['name']} ({r['code']}) · {r['day_date']}\n"
                 f"  {how}, {format_price(r['max_limit_price'], r['market'])} 초과 시 포기\n"
                 f"  투자금: 계좌총액의 1/{result['top_n']} | 손절가: 체결가의 92%\n  {r['buy_reason']}")
+            if allow_duplicate or b_key not in log:
+                analysis_footers.append(format_analysis_footer(r))
 
     for acc, r in result.get("watch", {}).items():
-        add(f"WATCH|{acc}|{r['day_date']}",
+        w_key = f"WATCH|{acc}|{r['day_date']}"
+        add(w_key,
             f"🔎 관심 후보 (전략 매수 신호 아님) [{acc}] {r['name']} ({r['code']}) · {r['day_date']}\n"
             f"  종가·현재가 {format_price(r['close'], r['market'])} | 20일 수익률 {r['mom_pct']:+.1f}%\n"
             f"  백테스트하지 않은 완화 조건입니다. 차트를 보고 직접 판단하세요.")
+        if allow_duplicate or w_key not in log:
+            analysis_footers.append(format_analysis_footer({**r, "buy_reason": "관심 후보(완화 조건)"}))
 
     # 14:50에 알린 후보가 종가 기준으로 조건을 벗어난 경우
     for key in list(log):
@@ -1822,7 +1906,10 @@ def dispatch_backtest_alerts(result: dict, allow_duplicate: bool = False) -> tup
 
     if not lines:
         return False, "새로 보낼 신호가 없습니다."
-    ok, msg = send_telegram_text(f"🚨 PSAR 알림 ({result['timestamp']} KST)\n\n" + "\n\n".join(lines))
+    full_msg = f"🚨 PSAR 알림 ({result['timestamp']} KST)\n\n" + "\n\n".join(lines)
+    if analysis_footers:
+        full_msg += "\n\n" + "\n".join(analysis_footers)
+    ok, msg = send_telegram_text(full_msg)
     if not ok:
         return False, msg
     log.update({k: today for k in keys})
@@ -1878,7 +1965,11 @@ def execute_full_scan(
         target_holdings = holdings
 
     tasks = [
-        (row.Code, row.Name, row.Market, row.Account, fetch_start_str, query_end_str, cfg)
+        (
+            row.Code, row.Name, row.Market, row.Account,
+            fetch_start_str, query_end_str, cfg,
+            getattr(row, "Marcap", 0.0),
+        )
         for row in universe_df.itertuples(index=False)
     ]
 
@@ -2065,6 +2156,15 @@ def dispatch_telegram_if_signals(result: dict, allow_duplicate: bool = False) ->
                 f"  - 손절가(-8%): {format_price(r['stop_loss_price'], r['market'])}\n"
                 f"  - 선정 사유: {r['buy_reason']}"
             )
+
+    analysis_footers = [
+        format_analysis_footer(r)
+        for acc in ["일반계좌", "연금계좌", "업비트계좌", "미국계좌"]
+        for _, r in new_buys[acc]
+    ]
+    if analysis_footers:
+        lines.append("")
+        lines.extend(analysis_footers)
 
     report_msg = "\n".join(lines)
     ok, status_msg = send_telegram_text(report_msg)
