@@ -1943,6 +1943,44 @@ def send_telegram_text(text_msg: str, token: str = "", chat_id: str = "") -> tup
             return False, f"텔레그램 네트워크 오류: {e}"
     return True, "발송 성공"
 
+def send_telegram_with_dart_button(
+    text_msg: str,
+    code: str,
+    name: str,
+    market: str = "KOSPI",
+    token: str = "",
+    chat_id: str = "",
+) -> tuple[bool, str]:
+    """인라인 버튼([📑 5단계 심층 리포트 보기])을 붙여 텔레그램 메시지 발송"""
+    if not token or not chat_id:
+        token, chat_id = get_telegram_credentials()
+    if not token or not chat_id:
+        return False, "텔레그램 Bot Token 또는 Chat ID가 설정되지 않았습니다."
+
+    # Telegram callback_data 64바이트 제한 고려: code|market 우선 전달
+    cb_data = f"DART|{code}|{market}"
+    reply_markup = {
+        "inline_keyboard": [
+            [{"text": f"📑 {name} 5단계 심층 리포트 보기", "callback_data": cb_data}]
+        ]
+    }
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    try:
+        resp = requests.post(
+            url,
+            json={
+                "chat_id": chat_id,
+                "text": text_msg[:3800],
+                "reply_markup": reply_markup,
+            },
+            timeout=10,
+        )
+        if resp.status_code != 200:
+            return False, f"텔레그램 API 오류 ({resp.status_code}): {resp.text}"
+        return True, "발송 성공"
+    except Exception as e:
+        return False, f"텔레그램 네트워크 오류: {e}"
+
 
 def evaluate_holdings_sell_signals(
     holdings: list,
@@ -2310,6 +2348,31 @@ def dispatch_backtest_alerts(result: dict, allow_duplicate: bool = False) -> tup
     ok, msg = send_telegram_text(full_msg)
     if not ok:
         return False, msg
+    # 국내 주식 매수·관심 종목에 대해 DART 리포트 요청용 인라인 버튼 발송
+    btn_sent_codes = set()
+    for acc, items in result["buy_recs"].items():
+        for r in items:
+            if r["market"] not in ("ETF", "CRYPTO") and not r["market"].startswith("US") and r["code"] not in btn_sent_codes:
+                b_key = f"{'PRE' if r.get('preview', False) else 'BUY'}|{acc}|{r['code']}|{r['day_date']}"
+                if b_key in keys:
+                    send_telegram_with_dart_button(
+                        f"👇 [{r['name']} ({r['code']})] 원할 때 아래 버튼을 누르면 DART 5단계 심층 리포트를 생성해 리포트방으로 보냅니다.",
+                        code=r["code"],
+                        name=r["name"],
+                        market=r["market"],
+                    )
+                    btn_sent_codes.add(r["code"])
+    for acc, r in result.get("watch", {}).items():
+        if r["market"] not in ("ETF", "CRYPTO") and not r["market"].startswith("US") and r["code"] not in btn_sent_codes:
+            w_key = f"WATCH|{acc}|{r['day_date']}"
+            if w_key in keys:
+                send_telegram_with_dart_button(
+                    f"👇 [관심 후보: {r['name']} ({r['code']})] 원할 때 아래 버튼을 누르면 DART 5단계 심층 리포트를 생성해 리포트방으로 보냅니다.",
+                    code=r["code"],
+                    name=r["name"],
+                    market=r["market"],
+                )
+                btn_sent_codes.add(r["code"])
     log.update({k: today for k in keys})
     save_json_file(SENT_LOG_FILE, {"bt": log})
     return True, f"{len(keys)}건 텔레그램 발송 완료"
@@ -2598,6 +2661,15 @@ def dispatch_telegram_if_signals(result: dict, allow_duplicate: bool = False) ->
     report_msg = "\n".join(lines)
     ok, status_msg = send_telegram_text(report_msg)
     if ok:
+        for acc in new_buys:
+            for _, r in new_buys[acc]:
+                if r["market"] not in ("ETF", "CRYPTO") and not r["market"].startswith("US"):
+                    send_telegram_with_dart_button(
+                        f"👇 [{r['name']} ({r['code']})] 원할 때 아래 버튼을 누르면 DART 5단계 심층 리포트를 생성해 리포트방으로 보냅니다.",
+                        code=r["code"],
+                        name=r["name"],
+                        market=r["market"],
+                    )
         for acc in new_buys:
             for key, _ in new_buys[acc]:
                 today_sent_keys.add(key)
