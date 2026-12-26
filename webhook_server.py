@@ -1,8 +1,9 @@
 import io
-import json
 import os
+import re
 import xml.etree.ElementTree as ET
 import zipfile
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 import requests
@@ -16,8 +17,9 @@ TELEGRAM_REPORT_CHAT_ID = os.getenv("TELEGRAM_REPORT_CHAT_ID", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 OPENDART_API_KEY = os.getenv("OPENDART_API_KEY", "").strip()
 
-# 메모리 캐시 (서버 재시작 전까지 DART 고유번호 매핑 재사용)
 _CORP_MAP_CACHE: dict[str, str] = {}
+# DART 자료 없음으로 대기 중인 종목 정보 (chat_id -> {"code": ..., "name": ..., "market": ...})
+_PENDING_UPLOAD: dict[str, dict] = {}
 
 
 def get_dart_corp_code_map() -> dict[str, str]:
@@ -41,22 +43,51 @@ def get_dart_corp_code_map() -> dict[str, str]:
     return _CORP_MAP_CACHE
 
 
-def fetch_latest_news_titles(code: str, max_items: int = 5) -> list[str]:
+def fetch_weekly_theme_news(code: str, name: str = "", max_fetch: int = 50) -> tuple[list[str], list[tuple[str, int]]]:
+    """최근 1주일간 뉴스 제목과 가장 빈도수가 높은 핵심 테마/키워드 TOP 5 추출"""
     titles = []
+    cutoff_dt = datetime.now(KST) - timedelta(days=7)
     try:
-        url = f"https://m.stock.naver.com/api/news/stock/{code}?pageSize={max_items}&page=1"
-        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
+        url = f"https://m.stock.naver.com/api/news/stock/{code}?pageSize={max_fetch}&page=1"
+        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=6)
         if r.status_code == 200:
             for item in r.json():
                 for art in item.get("items", []):
+                    dt_str = str(art.get("datetime", "")).strip()  # YYYYMMDDHHMMSS
+                    if len(dt_str) >= 8 and dt_str[:8].isdigit():
+                        try:
+                            art_dt = datetime.strptime(dt_str[:8], "%Y%m%d").replace(tzinfo=KST)
+                            if art_dt < cutoff_dt:
+                                continue
+                        except Exception:
+                            pass
                     t = art.get("title", "").replace("&quot;", '"').replace("&amp;", "&").strip()
                     if t:
                         titles.append(t)
-                    if len(titles) >= max_items:
-                        return titles
     except Exception:
         pass
-    return titles
+
+    # 불용어 제거 후 빈도수 TOP 5 키워드(테마) 추출
+    stopwords = {
+        "오늘", "내일", "이번", "지난", "올해", "내년", "최근", "현재", "전망", "발표",
+        "기자", "뉴스", "속보", "특징주", "주식", "주가", "증시", "상승", "하락", "급등",
+        "급락", "강세", "약세", "마감", "장중", "국내", "미국", "중국", "한국", "시장",
+        "투자", "매수", "매도", "목표가", "리포트", "분석", "관련", "대비", "최대", "최고",
+        "record", "stock", "news",
+    }
+    if name:
+        stopwords.add(name)
+
+    words = []
+    for t in titles:
+        tokens = re.findall(r"[가-힣A-Za-z0-9]{2,}", t)
+        for w in tokens:
+            if w in stopwords or w.isdigit():
+                continue
+            words.append(w)
+
+    top_themes = Counter(words).most_common(5)
+    return titles[:10], top_themes
 
 
 def fetch_dart_1y_context(stock_code: str) -> dict:
@@ -69,7 +100,6 @@ def fetch_dart_1y_context(stock_code: str) -> dict:
     bgn_s = (end_dt - timedelta(days=365)).strftime("%Y%m%d")
     end_s = end_dt.strftime("%Y%m%d")
 
-    # 1) 정기보고서 (A)
     try:
         r_a = requests.get(
             "https://opendart.fss.or.kr/api/list.json",
@@ -81,7 +111,6 @@ def fetch_dart_1y_context(stock_code: str) -> dict:
     except Exception:
         pass
 
-    # 2) 주요사항보고서/오버행 (B)
     try:
         r_b = requests.get(
             "https://opendart.fss.or.kr/api/list.json",
@@ -96,7 +125,6 @@ def fetch_dart_1y_context(stock_code: str) -> dict:
     except Exception:
         pass
 
-    # 3) 재무제표 주요계정
     key_accounts = ("매출액", "영업이익", "당기순이익", "영업활동현금흐름", "자산총계", "부채총계", "자본총계", "유동부채", "단기차입금")
     for bsns_year in (str(end_dt.year - 1), str(end_dt.year - 2)):
         try:
@@ -129,73 +157,7 @@ def send_telegram_text(chat_id: str, text_msg: str):
         requests.post(url, json={"chat_id": chat_id, "text": text_msg[i : i + 3800]}, timeout=10)
 
 
-def generate_and_send_dart_report(code: str, name: str, market: str, target_chat_id: str):
-    if market in ("ETF", "CRYPTO") or market.startswith("US"):
-        send_telegram_text(target_chat_id, f"ℹ️ {name}({code})는 국내 상장 주식이 아니므로 DART 공시 리포트 대상이 아닙니다.")
-        return
-
-    dart_ctx = fetch_dart_1y_context(code)
-    news_list = fetch_latest_news_titles(code, max_items=5)
-
-    reg_txt = "\n".join(f"- {x}" for x in dart_ctx["regular_reports"]) or "최근 1년 정기보고서 없음"
-    oh_txt = "\n".join(f"- {x}" for x in dart_ctx["overhang_disclosures"]) or "최근 1년 CB/BW/EB/유상증자 등 주요사항보고서 없음"
-    fin_txt = "\n".join(f"- {x}" for x in dart_ctx["financial_summary"]) or "재무제표 주요계정 없음"
-    news_txt = "\n".join(f"- {x}" for x in news_list) or "최근 뉴스 없음"
-
-    prompt = f"""
-# 역할
-당신은 글로벌 헤지펀드 및 탑티어 자산운용사에서 15년 이상 경력을 쌓은 '수석 바이사이드(Buy-side) 주식 애널리스트'입니다.
-
-# 핵심 분석 원칙 (반드시 준수)
-1. **철저한 소스 기반(Zero Hallucination):** 아래 제공된 공시, 재무제표, 뉴스 데이터에 있는 팩트와 수치만 사용하세요. 자료에 없는 내용은 절대 추측하거나 외부 지식으로 지어내지 말고, 반드시 "제공된 자료에 해당 정보 없음"이라고 명시하세요.
-2. **근거 제시:** 모든 핵심 주장과 수치 뒤에는 출처(예: [2025 사업보고서], [최근 주요사항보고서], [최근 뉴스])를 병기하세요.
-3. **객관적 중립성:** 무조건적인 낙관론(Bull)이나 비관론(Bear)을 피하고, 항상 긍정적 요인과 리스크 요인의 확률과 파급력을 균형 있게 저울질하세요.
-4. **숫자 중심의 사고:** "매출이 많이 늘었다" 같은 모호한 표현 대신 "전년 동기 대비 매출액 OO% 증가(OOO억 원 → OOO억 원)"와 같이 정량적으로 서술하세요.
-5. **표와 개조식 활용:** 가독성을 높이기 위해 비교·재무 데이터는 반드시 마크다운 표(Table)로 정리하고, 핵심 인사이트는 두괄식 개조식으로 작성하세요.
-
-# 분석 대상 종목: {name} ({code})
-[최근 1년 정기보고서]
-{reg_txt}
-
-[최근 1년 재무제표 주요계정]
-{fin_txt}
-
-[최근 1년 오버행·희석 공시(CB/BW/EB/유상증자 등)]
-{oh_txt}
-
-[최근 뉴스 제목]
-{news_txt}
-
-# [단계별 실전] 전문가용 종목 분석 리포트 (1~5단계 순서대로 작성)
-
-## 1단계: 비즈니스 모델 & 경제적 해자 해부
-1. 수익 구조: 사업부별 매출 비중, 영업이익 비중, 마진율(OPM)을 표로 정리해 주세요. (어디서 진짜 돈을 버는지 명시, 자료 부족 시 "제공된 자료에 해당 정보 없음")
-2. 핵심 경쟁력(경제적 해자): 경쟁사 대비 압도적인 강점(원가 우위, 네트워크 효과, 전환 비용, 무형자산 등)을 구체적인 사례와 수치로 설명해 주세요.
-3. 산업 내 위치 및 밸류체인: 전방 산업(고객사)과 후방 산업(공급망)에서의 협상력(가격 전가력)을 분석해 주세요.
-
-## 2단계: 재무제표 건전성 & 이익의 질 검증
-1. 핵심 지표 추이: 제공된 재무 데이터를 바탕으로 매출액, 영업이익, 당기순이익, 영업이익률(OPM), ROE, 부채비율, 유동비율을 표로 정리해 주세요.
-2. 현금흐름 검증: 영업활동현금흐름(OCF)과 당기순이익의 괴리가 있는지 확인하고, 잉여현금흐름(FCF = OCF - CAPEX) 추이를 분석해 주세요.
-3. 재무적 특이사항(Red Flag 점검): 매출채권이나 재고자산이 매출 성장률보다 과도하게 늘어나고 있지는 않은지, 우발부채·소송·CB/BW 발행 등 주주가치 훼손 요소가 있는지 자료에서 찾아 보고해 주세요.
-
-## 3단계: 성장 동력(Catalyst) & 경영진의 뉘앙스 분석
-1. 핵심 성장 모멘텀(Catalyst): 향후 1~3년 내 실적을 폭발적으로 끌어올릴 신제품, 신규 수주, 증설(CAPEX), 해외 진출 계획을 일정과 함께 정리해 주세요.
-2. 가이던스 신뢰도: 과거에 경영진이 제시했던 목표(가이던스) 대비 실제 달성률이 어떠했는지 자료를 바탕으로 평가해 주세요.
-3. 자본 배분(Capital Allocation): 벌어들인 현금을 R&D, 설비투자, M&A, 배당, 자사주 매입/소각 중 어디에 집중하고 있는지 분석해 주세요.
-
-## 4단계: 악마의 대변인 (리스크 & 반론 제기)
-당신이 이 주식을 '공매도(Short)'하려는 냉혹한 헤지펀드 매니저라고 가정하세요. 제공된 자료에서 이 기업의 약점과 최악의 시나리오(Bear Case)를 5가지 이상 집요하게 찾아내어 공격적인 톤으로 비판해 주세요.
-(예: 특정 고객사/제품 편중도, 원재료 가격 상승 취약성, 경쟁 심화, 규제 리스크, 기술 진부화, 오버행 이슈 등)
-그리고 각 리스크가 현실화될 경우 실적에 미칠 파급력을 '상/중/하'로 평가해 주세요.
-
-## 5단계: 최종 투자 의사결정 메모 (Investment Memo)
-1. 한 줄 투자 아이디어 (Thesis): 이 기업을 지금 사야 하는(또는 피해야 하는) 가장 핵심적인 이유 1문장.
-2. Bull / Base / Bear 시나리오: 각 시나리오별 핵심 전제 조건과 예상되는 실적 방향성 요약 표.
-3. 핵심 모니터링 지표(KPI): 내가 이 종목에 투자한 뒤 매 분기 반드시 추적해야 할 핵심 숫자 3가지(이 숫자가 꺾이면 즉시 매도해야 하는 트리거).
-4. 경영진에게 묻고 싶은 질문(Q&A): 자료만으로는 명확히 해소되지 않은 의문점 3가지를 날카롭게 뽑아주세요.
-""".strip()
-
-    report_text = ""
+def _call_gemini_report(prompt: str) -> str:
     for model_name in ("gemini-2.5-flash", "gemini-2.5-pro"):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
         try:
@@ -207,15 +169,132 @@ def generate_and_send_dart_report(code: str, name: str, market: str, target_chat
             if resp.status_code == 200:
                 cands = resp.json().get("candidates", [])
                 if cands:
-                    report_text = cands[0]["content"]["parts"][0]["text"].strip()
-                    break
+                    return cands[0]["content"]["parts"][0]["text"].strip()
         except Exception:
             continue
+    return ""
+
+
+def _build_5step_prompt(name: str, code: str, reg_txt: str, fin_txt: str, oh_txt: str, news_txt: str, theme_txt: str, extra_doc_txt: str = "") -> str:
+    extra_block = f"\n[사용자 직접 업로드 자료]\n{extra_doc_txt[:25000]}\n" if extra_doc_txt else ""
+    return f"""
+# 역할
+당신은 글로벌 헤지펀드 및 탑티어 자산운용사에서 15년 이상 경력을 쌓은 '수석 바이사이드(Buy-side) 주식 애널리스트'입니다.
+
+# 핵심 분석 원칙 (반드시 준수)
+1. **철저한 소스 기반(Zero Hallucination):** 아래 제공된 공시, 재무제표, 사용자 업로드 자료, 뉴스 데이터에 있는 팩트와 수치만 사용하세요. 자료에 없는 내용은 절대 추측하거나 외부 지식으로 지어내지 말고, 반드시 "제공된 자료에 해당 정보 없음"이라고 명시하세요.
+2. **근거 제시:** 모든 핵심 주장과 수치 뒤에는 출처(예: [2025 사업보고서], [업로드 자료], [최근 1주일 뉴스])를 병기하세요.
+3. **객관적 중립성:** 무조건적인 낙관론(Bull)이나 비관론(Bear)을 피하고, 항상 긍정적 요인과 리스크 요인의 확률과 파급력을 균형 있게 저울질하세요.
+4. **숫자 중심의 사고:** "매출이 많이 늘었다" 같은 모호한 표현 대신 "전년 동기 대비 매출액 OO% 증가(OOO억 원 → OOO억 원)"와 같이 정량적으로 서술하세요.
+5. **표와 개조식 활용:** 비교·재무 데이터는 마크다운 표(Table)로 정리하고, 핵심 인사이트는 두괄식 개조식으로 작성하세요.
+
+# 분석 대상 종목: {name} ({code})
+[최근 1주일간 가장 빈도수가 높은 핵심 테마/키워드 TOP 5]
+{theme_txt}
+
+[최근 1주일 주요 뉴스 제목]
+{news_txt}
+
+[최근 1년 정기보고서]
+{reg_txt}
+
+[최근 1년 재무제표 주요계정]
+{fin_txt}
+
+[최근 1년 오버행·희석 공시(CB/BW/EB/유상증자 등)]
+{oh_txt}
+{extra_block}
+
+# [단계별 실전] 전문가용 종목 분석 리포트 (1~5단계 순서대로 작성)
+
+## 0단계: 최근 1주일 시장 관심 테마 요약
+- 빈도수 상위 키워드(테마)와 뉴스를 종합해 지금 시장이 이 종목에 반응하는 핵심 테마를 2~3줄로 요약해 주세요.
+
+## 1단계: 비즈니스 모델 & 경제적 해자 해부
+1. 수익 구조: 사업부별 매출 비중, 영업이익 비중, 마진율(OPM)을 표로 정리해 주세요.
+2. 핵심 경쟁력(경제적 해자): 경쟁사 대비 강점을 구체적인 사례와 수치로 설명해 주세요.
+3. 산업 내 위치 및 밸류체인: 전방/후방 산업에서의 협상력(가격 전가력)을 분석해 주세요.
+
+## 2단계: 재무제표 건전성 & 이익의 질 검증
+1. 핵심 지표 추이: 매출액, 영업이익, 당기순이익, 영업이익률(OPM), ROE, 부채비율, 유동비율을 표로 정리해 주세요.
+2. 현금흐름 검증: 영업활동현금흐름(OCF)과 당기순이익의 괴리 및 잉여현금흐름(FCF = OCF - CAPEX) 추이를 분석해 주세요.
+3. 재무적 특이사항(Red Flag 점검): 매출채권·재고자산 급증, 우발부채·소송·CB/BW 발행 등 주주가치 훼손 요소를 점검해 주세요.
+
+## 3단계: 성장 동력(Catalyst) & 경영진의 뉘앙스 분석
+1. 핵심 성장 모멘텀(Catalyst): 신제품, 신규 수주, 증설(CAPEX), 해외 진출 계획을 일정과 함께 정리해 주세요.
+2. 가이던스 신뢰도: 과거 목표 대비 실제 달성률을 평가해 주세요.
+3. 자본 배분(Capital Allocation): R&D, 설비투자, M&A, 배당, 자사주 매입/소각 방향을 분석해 주세요.
+
+## 4단계: 악마의 대변인 (리스크 & 반론 제기)
+공매도(Short) 관점에서 약점과 최악의 시나리오(Bear Case)를 5가지 이상 찾아 공격적으로 비판하고, 각 리스크의 파급력을 [상/중/하]로 평가해 주세요.
+
+## 5단계: 최종 투자 의사결정 메모 (Investment Memo)
+1. 한 줄 투자 아이디어 (Thesis): 핵심 이유 1문장.
+2. Bull / Base / Bear 시나리오 요약 표.
+3. 핵심 모니터링 지표(KPI): 매 분기 추적할 핵심 숫자 3가지.
+4. 경영진에게 묻고 싶은 질문(Q&A) 3가지.
+""".strip()
+
+
+def generate_and_send_dart_report(code: str, name: str, market: str, target_chat_id: str, extra_doc_txt: str = ""):
+    if market in ("ETF", "CRYPTO") or market.startswith("US"):
+        send_telegram_text(target_chat_id, f"ℹ️ {name}({code})는 국내 상장 주식이 아니므로 DART 공시 리포트 대상이 아닙니다.")
+        return
+
+    dart_ctx = fetch_dart_1y_context(code)
+    has_dart = bool(dart_ctx["regular_reports"] or dart_ctx["financial_summary"] or dart_ctx["overhang_disclosures"])
+    news_list, top_themes = fetch_weekly_theme_news(code, name=name, max_fetch=50)
+
+    theme_txt = "\n".join(f"- {kw} ({cnt}회 언급)" for kw, cnt in top_themes) or "최근 1주일간 추출된 테마 키워드 없음"
+    news_txt = "\n".join(f"- {x}" for x in news_list) or "최근 1주일 뉴스 없음"
+
+    # DART 자료도 없고 사용자 업로드 자료도 없을 때 -> 업로드 대기 안내
+    if not has_dart and not extra_doc_txt:
+        _PENDING_UPLOAD[target_chat_id] = {"code": code, "name": name, "market": market}
+        send_telegram_text(
+            target_chat_id,
+            f"⚠️ [{name} ({code})] OpenDART에서 최근 1년 공시·재무 자료를 찾지 못했습니다.\n\n"
+            f"📌 현재 채팅방에 **사업보고서/IR PDF 또는 텍스트 파일**을 올려주시거나 내용을 붙여넣어 주시면,\n"
+            f"최근 1주일 테마 뉴스({', '.join(kw for kw, _ in top_themes[:3]) or '없음'})와 합쳐서 1~5단계 심층 리포트를 자동 작성해 드립니다!"
+        )
+        return
+
+    reg_txt = "\n".join(f"- {x}" for x in dart_ctx["regular_reports"]) or "최근 1년 정기보고서 없음"
+    oh_txt = "\n".join(f"- {x}" for x in dart_ctx["overhang_disclosures"]) or "최근 1년 CB/BW/EB/유상증자 등 주요사항보고서 없음"
+    fin_txt = "\n".join(f"- {x}" for x in dart_ctx["financial_summary"]) or "재무제표 주요계정 없음"
+
+    prompt = _build_5step_prompt(name, code, reg_txt, fin_txt, oh_txt, news_txt, theme_txt, extra_doc_txt)
+    report_text = _call_gemini_report(prompt)
 
     if report_text:
         send_telegram_text(target_chat_id, report_text)
     else:
-        send_telegram_text(target_chat_id, f"⚠️ {name}({code}) 리포트 생성에 실패했습니다. 잠시 후 다시 눌러주세요.")
+        send_telegram_text(target_chat_id, f"⚠️ {name}({code}) 리포트 생성에 실패했습니다. 잠시 후 다시 시도해 주세요.")
+
+
+def _extract_text_from_telegram_file(file_id: str, file_name: str) -> str:
+    """텔레그램에 업로드된 PDF/TXT 파일에서 텍스트 추출"""
+    meta = requests.get(
+        f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getFile",
+        params={"file_id": file_id},
+        timeout=10,
+    ).json()
+    file_path = meta.get("result", {}).get("file_path", "")
+    if not file_path:
+        return ""
+    file_bytes = requests.get(
+        f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}",
+        timeout=30,
+    ).content
+
+    if file_name.lower().endswith(".pdf"):
+        try:
+            from pypdf import PdfReader
+            reader = PdfReader(io.BytesIO(file_bytes))
+            return "\n".join(page.extract_text() or "" for page in reader.pages[:25])
+        except Exception:
+            return ""
+    return file_bytes.decode("utf-8", errors="ignore")
 
 
 @app.get("/")
@@ -226,27 +305,53 @@ def health_check():
 @app.post("/webhook")
 async def telegram_webhook(request: Request, background_tasks: BackgroundTasks):
     data = await request.json()
+
+    # 1) 인라인 버튼 클릭 처리
     cb = data.get("callback_query")
-    if not cb:
+    if cb:
+        cb_data = cb.get("data", "")
+        if not cb_data.startswith("DART|"):
+            return {"ok": True}
+
+        parts = cb_data.split("|")
+        code = parts[1] if len(parts) > 1 else ""
+        market = parts[2] if len(parts) > 2 else "KOSPI"
+        name = parts[3] if len(parts) > 3 else code
+
+        requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/answerCallbackQuery",
+            json={"callback_query_id": cb["id"], "text": f"📑 {name}({code}) 심층 리포트 생성 중..."},
+            timeout=5,
+        )
+        target_chat = TELEGRAM_REPORT_CHAT_ID or str(cb["message"]["chat"]["id"])
+        background_tasks.add_task(generate_and_send_dart_report, code, name, market, target_chat)
         return {"ok": True}
 
-    cb_data = cb.get("data", "")
-    if not cb_data.startswith("DART|"):
-        return {"ok": True}
+    # 2) 사용자가 직접 업로드한 파일 또는 텍스트 처리 (DART 자료 없을 때 보완)
+    msg = data.get("message")
+    if msg:
+        chat_id = str(msg["chat"]["id"])
+        pending = _PENDING_UPLOAD.get(chat_id)
+        if not pending:
+            return {"ok": True}
 
-    parts = cb_data.split("|")
-    code = parts[1] if len(parts) > 1 else ""
-    market = parts[2] if len(parts) > 2 else "KOSPI"
-    name = parts[3] if len(parts) > 3 else code
+        extra_txt = ""
+        if "document" in msg:
+            doc = msg["document"]
+            send_telegram_text(chat_id, f"📥 '{doc.get('file_name', '파일')}' 확인 중입니다. 곧 리포트를 작성해 드릴게요...")
+            extra_txt = _extract_text_from_telegram_file(doc["file_id"], doc.get("file_name", ""))
+        elif "text" in msg and len(msg["text"]) > 50:
+            extra_txt = msg["text"]
 
-    # 1) 텔레그램 버튼 스피너 즉시 해제 (1초 내 응답)
-    requests.post(
-        f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/answerCallbackQuery",
-        json={"callback_query_id": cb["id"], "text": f"📑 {name}({code}) 심층 리포트 생성 중..."},
-        timeout=5,
-    )
+        if extra_txt.strip():
+            _PENDING_UPLOAD.pop(chat_id, None)
+            background_tasks.add_task(
+                generate_and_send_dart_report,
+                pending["code"],
+                pending["name"],
+                pending["market"],
+                chat_id,
+                extra_txt,
+            )
 
-    # 2) 리포트방으로 백그라운드 생성·전송
-    target_chat = TELEGRAM_REPORT_CHAT_ID or str(cb["message"]["chat"]["id"])
-    background_tasks.add_task(generate_and_send_dart_report, code, name, market, target_chat)
     return {"ok": True}
