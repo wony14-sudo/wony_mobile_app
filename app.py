@@ -30,7 +30,7 @@ DEFAULT_TELEGRAM_BOT_TOKEN = ""  # st.secrets 또는 환경변수에 설정
 DEFAULT_TELEGRAM_CHAT_ID = ""  # st.secrets 또는 환경변수에 설정
 DEFAULT_TELEGRAM_REPORT_CHAT_ID = "-5401038625"  # DART 5단계 심층 리포트 전용방
 DEFAULT_GEMINI_API_KEY = ""  # st.secrets 또는 환경변수에 설정
-DEFAULT_OPENDART_API_KEY = ""  # OpenDART API 키 (st.secrets 또는 환경변수에 설정)
+DEFAULT_OPENDART_API_KEY = ""  # st.secrets 또는 환경변수에 설정
 DEFAULT_GITHUB_GIST_TOKEN = ""  # st.secrets 또는 환경변수에 설정
 DEFAULT_GITHUB_GIST_ID = ""  # st.secrets 또는 환경변수에 설정
 
