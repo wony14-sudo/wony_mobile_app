@@ -158,21 +158,27 @@ def send_telegram_text(chat_id: str, text_msg: str):
 
 
 def _call_gemini_report(prompt: str) -> str:
+    last_err = ""
     for model_name in ("gemini-2.5-flash", "gemini-2.5-pro"):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
         try:
             resp = requests.post(
                 url,
                 json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"temperature": 0.1}},
-                timeout=(10, 60),
+                timeout=(10, 120),
             )
             if resp.status_code == 200:
                 cands = resp.json().get("candidates", [])
                 if cands:
                     return cands[0]["content"]["parts"][0]["text"].strip()
-        except Exception:
+            else:
+                last_err = f"[{model_name}] HTTP {resp.status_code}: {resp.text[:200]}"
+                print(last_err)
+        except Exception as e:
+            last_err = f"[{model_name}] Error: {e}"
+            print(last_err)
             continue
-    return ""
+    return f"⚠️ 리포트 생성 실패 원인:\n{last_err}"
 
 
 def _build_5step_prompt(name: str, code: str, reg_txt: str, fin_txt: str, oh_txt: str, news_txt: str, theme_txt: str, extra_doc_txt: str = "") -> str:
