@@ -159,7 +159,8 @@ def send_telegram_text(chat_id: str, text_msg: str):
 
 def _call_gemini_report(prompt: str) -> str:
     last_err = ""
-    for model_name in ("gemini-2.5-flash", "gemini-2.5-pro"):
+    # 에러 메시지가 안내한 최신 모델(gemini-3.8-flash)로 교체
+    for model_name in ("gemini-3.8-flash",):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
         try:
             resp = requests.post(
