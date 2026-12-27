@@ -269,8 +269,6 @@ def _build_5step_prompt(name: str, code: str, reg_txt: str, fin_txt: str, oh_txt
 [최근 1년 오버행·희석 공시(CB/BW/EB/유상증자 등)]
 {oh_txt}
 
-[최근 1년 수주·단일판매ㆍ공급계약 체결 공시]
-{order_txt}
 {extra_block}
 
 # [알림봇 포착 종목 전용] 고속 검증 리포트 (1~3단계 순서대로 작성)
