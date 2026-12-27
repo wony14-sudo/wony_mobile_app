@@ -94,7 +94,7 @@ LEADER_HIGH_BARS = 252                 # 252일 고가의
 LEADER_HIGH_RATIO = 0.90               # 90% 이상
 LEADER_RS_BARS = 120                   # 120일 수익률이
 LEADER_RS_PCT = 0.90                   # 대상 주식 중 상위 10%
-LEADER_INDEX_MA = 60                   # 지수가 20일선과 60일선 모두 위
+LEADER_INDEX_MA = 20                   # 지수가 20일선 위일 때만 신규 매수 허용
 
 # [백테스트 방식] 1D_SWING: 완성된 일봉으로 판정 → 다음 거래일 시가 매매, -8% 손절만 즉시
 BACKTEST_MODE = True
@@ -1040,7 +1040,7 @@ def fetch_market_bull_status(end_date: str, cfg: dict, crypto_only: bool = False
                     continue
         status["ETF"] = status["KOSPI"]  # ETF는 기존대로 20일선만 적용
 
-        if USE_STOCK_LEADER_FILTER and cfg.get("leader_filter"):
+        if USE_STOCK_LEADER_FILTER and cfg.get("leader_filter") and LEADER_INDEX_MA != ma_bars:
             for mkt, sym in [("KOSPI", "KS11"), ("KOSDAQ", "KQ11")]:
                 try:
                     daily = fdr.DataReader(sym, fetch_start, end_date)
@@ -2789,8 +2789,8 @@ def run_streamlit_app():
         else:
             st.caption(f"📋 **적용 규칙:** {active_cfg['desc']}")
         if USE_STOCK_LEADER_FILTER and active_cfg.get("leader_filter"):
-            st.caption("🏆 **주식 추가 조건:** 120일선 위 · 252일 고가 90% 이상 · 120일 수익률 상위 10% · 지수 20·60일선 위")
-
+            st.caption("🏆 **주식 추가 조건:** 120일선 위 · 252일 고가 90% 이상 · 120일 수익률 상위 10% · 지수 20일선 위")
+            
         c_opt1, c_opt2 = st.columns(2)
         with c_opt1:
             enforce_confirm = st.toggle(
