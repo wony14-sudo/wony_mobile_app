@@ -151,10 +151,18 @@ def fetch_dart_1y_context(stock_code: str) -> dict:
     return ctx
 
 
-def send_telegram_text(chat_id: str, text_msg: str):
+def send_telegram_text(chat_id: str, text_msg: str, header: str = ""):
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    for i in range(0, len(text_msg), 3800):
-        requests.post(url, json={"chat_id": chat_id, "text": text_msg[i : i + 3800]}, timeout=10)
+    max_len = 3600  # 헤더 길이를 고려해 여유 있게 분할
+    chunks = [text_msg[i : i + max_len] for i in range(0, len(text_msg), max_len)] or [text_msg]
+    total = len(chunks)
+
+    for idx, chunk in enumerate(chunks, start=1):
+        prefix = ""
+        if header:
+            part_txt = f" ({idx}/{total})" if total > 1 else ""
+            prefix = f"📌 {header}{part_txt}\n{'─' * 18}\n"
+        requests.post(url, json={"chat_id": chat_id, "text": prefix + chunk}, timeout=10)
 
 
 def _call_gemini_report(prompt: str) -> str:
@@ -270,7 +278,11 @@ def generate_and_send_dart_report(code: str, name: str, market: str, target_chat
     report_text = _call_gemini_report(prompt)
 
     if report_text:
-        send_telegram_text(target_chat_id, report_text)
+        send_telegram_text(
+            target_chat_id,
+            report_text,
+            header=f"{name} ({code}) 심층 분석 리포트",
+        )
     else:
         send_telegram_text(target_chat_id, f"⚠️ {name}({code}) 리포트 생성에 실패했습니다. 잠시 후 다시 시도해 주세요.")
 
