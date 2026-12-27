@@ -247,6 +247,64 @@ def _build_5step_prompt(name: str, code: str, reg_txt: str, fin_txt: str, oh_txt
 """.strip()
 
 
+
+def _build_7step_deep_prompt(name: str, code: str, reg_txt: str, fin_txt: str, oh_txt: str, news_txt: str, theme_txt: str, extra_doc_txt: str = "") -> str:
+    extra_block = f"\n[사용자 직접 업로드 자료]\n{extra_doc_txt[:25000]}\n" if extra_doc_txt else ""
+    return f"""
+# 역할
+당신은 기관급 바이사이드(Buy-side) 리서치 센터의 수석 애널리스트입니다.
+
+# 분석 원칙
+1. 아래 제공된 공시, 재무제표, 뉴스, 업로드 자료에 있는 팩트와 수치만 사용하세요. 자료에 없는 내용은 추측하지 말고 "제공된 자료에 해당 정보 없음(추가 확인 필요)"으로 명시하세요.
+2. 비교·재무·시나리오 데이터는 반드시 마크다운 표(Table)로 깔끔하게 정리하세요.
+3. 모호한 서술 대신 수치 중심(증감률 %, 금액 억 원 등)으로 간결하게 작성하세요.
+
+# 분석 대상 종목: {name} ({code})
+[최근 1주일간 가장 빈도수가 높은 핵심 테마/키워드 TOP 5]
+{theme_txt}
+
+[최근 1주일 주요 뉴스 제목]
+{news_txt}
+
+[최근 1년 정기보고서]
+{reg_txt}
+
+[최근 1년 재무제표 주요계정]
+{fin_txt}
+
+[최근 1년 오버행·희석 공시(CB/BW/EB/유상증자 등)]
+{oh_txt}
+{extra_block}
+
+# [후속 심층 리포트] 기관급 7단계 종목 분석
+
+## 1. 산업 밸류체인 & 경쟁사(Peer) 마진 비교
+- 사업 분야 내 위치, 대표 제품, 경쟁사 대비 매출총이익률(GPM)/판관비율/영업이익률(OPM) 비교 표를 작성하세요.
+
+## 2. 수익성 구조 & 제품·지역 믹스
+- 매출액 → 매출원가 → 판관비 → 영업이익 구조 분해 (매출 1억 원당 영업이익 환산)
+- 제품별·내수/수출 매출 비중을 정리하세요.
+
+## 3. 최근 분기 실적 & 마진 변동 요인 (원가·환율·선적)
+- 전분기 대비(QoQ) / 전년 동기 대비(YoY) 매출·영업이익·OPM 변화 표
+- 원재료 사용액, 환율, 선적/인도 이연 등 마진 압박·개선 요인을 짚어주세요.
+
+## 4. 잉여현금흐름(FCF) 워터폴 & 운전자본 진단
+- 영업이익 → 추정세금 → NOPAT → 상각비 → CAPEX → 운전자본(매출채권·재고) → FCF 흐름을 표로 정리하세요.
+- FCF 변동의 가장 큰 원인 1가지를 명시하세요.
+
+## 5. 수주 현황 & 핵심 고객사 시나리오
+- 누적 신규 수주액, 수주잔고, 주요 공급계약 공시 요약 표
+- 핵심 고객사(또는 전방 산업) 확장 시 보수/기준/상향 수주 시나리오를 제시하세요.
+
+## 6. 정책·관세·매크로 변수 점검
+- 해당 산업에 영향을 주는 관세, 세액공제, 인허가, 규제 등 핵심 변수와 유불리를 판단하세요.
+
+## 7. 다음 분기 시나리오 & 요약 표
+- 보수 / 기준 / 상향 시나리오 표 (매출액, 영업이익, FCF)
+""".strip()
+
+
 def generate_and_send_dart_report(code: str, name: str, market: str, target_chat_id: str, extra_doc_txt: str = ""):
     if market in ("ETF", "CRYPTO") or market.startswith("US"):
         send_telegram_text(target_chat_id, f"ℹ️ {name}({code})는 국내 상장 주식이 아니므로 DART 공시 리포트 대상이 아닙니다.")
@@ -274,17 +332,30 @@ def generate_and_send_dart_report(code: str, name: str, market: str, target_chat
     oh_txt = "\n".join(f"- {x}" for x in dart_ctx["overhang_disclosures"]) or "최근 1년 CB/BW/EB/유상증자 등 주요사항보고서 없음"
     fin_txt = "\n".join(f"- {x}" for x in dart_ctx["financial_summary"]) or "재무제표 주요계정 없음"
 
-    prompt = _build_5step_prompt(name, code, reg_txt, fin_txt, oh_txt, news_txt, theme_txt, extra_doc_txt)
-    report_text = _call_gemini_report(prompt)
+    # 1차: 기존 알림봇 전용 고속 필터 리포트 (1~3단계 트레이딩 의사결정 카드)
+    fast_prompt = _build_5step_prompt(name, code, reg_txt, fin_txt, oh_txt, news_txt, theme_txt, extra_doc_txt)
+    fast_report = _call_gemini_report(fast_prompt)
 
-    if report_text:
+    if fast_report:
         send_telegram_text(
             target_chat_id,
-            report_text,
-            header=f"{name} ({code}) 심층 분석 리포트",
+            fast_report,
+            header=f"{name} ({code}) 1차 고속 필터 리포트",
         )
     else:
-        send_telegram_text(target_chat_id, f"⚠️ {name}({code}) 리포트 생성에 실패했습니다. 잠시 후 다시 시도해 주세요.")
+        send_telegram_text(target_chat_id, f"⚠️ {name}({code}) 1차 리포트 생성에 실패했습니다. 잠시 후 다시 시도해 주세요.")
+        return
+
+    # 2차(후속): 예시 리포트 스타일 기관급 7단계 심층 분석 리포트
+    deep_prompt = _build_7step_deep_prompt(name, code, reg_txt, fin_txt, oh_txt, news_txt, theme_txt, extra_doc_txt)
+    deep_report = _call_gemini_report(deep_prompt)
+
+    if deep_report:
+        send_telegram_text(
+            target_chat_id,
+            deep_report,
+            header=f"{name} ({code}) 후속 7단계 심층 리포트",
+        )
 
 
 def _extract_text_from_telegram_file(file_id: str, file_name: str) -> str:
