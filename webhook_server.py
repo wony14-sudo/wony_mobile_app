@@ -91,7 +91,7 @@ def fetch_weekly_theme_news(code: str, name: str = "", max_fetch: int = 50) -> t
 
 
 def fetch_dart_1y_context(stock_code: str) -> dict:
-    ctx = {"regular_reports": [], "overhang_disclosures": [], "financial_summary": []}
+    ctx = {"regular_reports": [], "overhang_disclosures": [], "order_disclosures": [], "financial_summary": []}
     corp_code = get_dart_corp_code_map().get(stock_code, "")
     if not corp_code:
         return ctx
@@ -125,6 +125,27 @@ def fetch_dart_1y_context(stock_code: str) -> dict:
     except Exception:
         pass
 
+    # 거래소공시(I)에서 수주/단일판매ㆍ공급계약체결 공시 조회
+    try:
+        r_i = requests.get(
+            "https://opendart.fss.or.kr/api/list.json",
+            params={
+                "crtfc_key": OPENDART_API_KEY,
+                "corp_code": corp_code,
+                "bgn_de": bgn_s,
+                "end_de": end_s,
+                "pblntf_ty": "I",
+                "page_count": 30,
+            },
+            timeout=10,
+        ).json()
+        for row in r_i.get("list", []):
+            nm = str(row.get("report_nm", ""))
+            if "공급계약" in nm or "단일판매" in nm or "수주" in nm:
+                ctx["order_disclosures"].append(f"{nm} ({row.get('rcept_dt', '')})")
+    except Exception:
+        pass
+
     key_accounts = ("매출액", "영업이익", "당기순이익", "영업활동현금흐름", "자산총계", "부채총계", "자본총계", "유동부채", "단기차입금")
     for bsns_year in (str(end_dt.year - 1), str(end_dt.year - 2)):
         try:
@@ -145,6 +166,34 @@ def fetch_dart_1y_context(stock_code: str) -> dict:
                         )
                 if ctx["financial_summary"]:
                     break
+        except Exception:
+            continue
+
+    # 전체 재무제표(CF: 현금흐름표)에서 FCF 워터폴용 세부 계정 추가 조회
+    cf_keywords = ("감가상각비", "무형자산상각비", "유형자산의 취득", "무형자산의 취득", "매출채권", "재고자산")
+    for bsns_year in (str(end_dt.year - 1), str(end_dt.year - 2)):
+        try:
+            r_all = requests.get(
+                "https://opendart.fss.or.kr/api/fnlttSinglAcntAll.json",
+                params={
+                    "crtfc_key": OPENDART_API_KEY,
+                    "corp_code": corp_code,
+                    "bsns_year": bsns_year,
+                    "reprt_code": "11011",
+                    "fs_div": "CFS",
+                },
+                timeout=12,
+            ).json()
+            if r_all.get("status") == "000" and r_all.get("list"):
+                for row in r_all["list"]:
+                    if row.get("sj_div") != "CF":
+                        continue
+                    acct = str(row.get("account_nm", "")).strip()
+                    if any(kw in acct for kw in cf_keywords):
+                        ctx["financial_summary"].append(
+                            f"[{bsns_year}/CF] {acct}: 당기 {row.get('thstrm_amount', '-')}원 / 전기 {row.get('frmtrm_amount', '-')}원"
+                        )
+                break
         except Exception:
             continue
 
@@ -219,6 +268,9 @@ def _build_5step_prompt(name: str, code: str, reg_txt: str, fin_txt: str, oh_txt
 
 [최근 1년 오버행·희석 공시(CB/BW/EB/유상증자 등)]
 {oh_txt}
+
+[최근 1년 수주·단일판매ㆍ공급계약 체결 공시]
+{order_txt}
 {extra_block}
 
 # [알림봇 포착 종목 전용] 고속 검증 리포트 (1~3단계 순서대로 작성)
@@ -248,7 +300,7 @@ def _build_5step_prompt(name: str, code: str, reg_txt: str, fin_txt: str, oh_txt
 
 
 
-def _build_7step_deep_prompt(name: str, code: str, reg_txt: str, fin_txt: str, oh_txt: str, news_txt: str, theme_txt: str, extra_doc_txt: str = "") -> str:
+def _build_7step_deep_prompt(name: str, code: str, reg_txt: str, fin_txt: str, oh_txt: str, order_txt: str, news_txt: str, theme_txt: str, extra_doc_txt: str = "") -> str:
     extra_block = f"\n[사용자 직접 업로드 자료]\n{extra_doc_txt[:25000]}\n" if extra_doc_txt else ""
     return f"""
 # 역할
@@ -311,7 +363,7 @@ def generate_and_send_dart_report(code: str, name: str, market: str, target_chat
         return
 
     dart_ctx = fetch_dart_1y_context(code)
-    has_dart = bool(dart_ctx["regular_reports"] or dart_ctx["financial_summary"] or dart_ctx["overhang_disclosures"])
+    has_dart = bool(dart_ctx["regular_reports"] or dart_ctx["financial_summary"] or dart_ctx["overhang_disclosures"] or dart_ctx.get("order_disclosures"))
     news_list, top_themes = fetch_weekly_theme_news(code, name=name, max_fetch=50)
 
     theme_txt = "\n".join(f"- {kw} ({cnt}회 언급)" for kw, cnt in top_themes) or "최근 1주일간 추출된 테마 키워드 없음"
@@ -331,6 +383,7 @@ def generate_and_send_dart_report(code: str, name: str, market: str, target_chat
     reg_txt = "\n".join(f"- {x}" for x in dart_ctx["regular_reports"]) or "최근 1년 정기보고서 없음"
     oh_txt = "\n".join(f"- {x}" for x in dart_ctx["overhang_disclosures"]) or "최근 1년 CB/BW/EB/유상증자 등 주요사항보고서 없음"
     fin_txt = "\n".join(f"- {x}" for x in dart_ctx["financial_summary"]) or "재무제표 주요계정 없음"
+    order_txt = "\n".join(f"- {x}" for x in dart_ctx.get("order_disclosures", [])) or "최근 1년 공급계약 공시 없음"
 
     # 1차: 기존 알림봇 전용 고속 필터 리포트 (1~3단계 트레이딩 의사결정 카드)
     fast_prompt = _build_5step_prompt(name, code, reg_txt, fin_txt, oh_txt, news_txt, theme_txt, extra_doc_txt)
@@ -347,7 +400,7 @@ def generate_and_send_dart_report(code: str, name: str, market: str, target_chat
         return
 
     # 2차(후속): 예시 리포트 스타일 기관급 7단계 심층 분석 리포트
-    deep_prompt = _build_7step_deep_prompt(name, code, reg_txt, fin_txt, oh_txt, news_txt, theme_txt, extra_doc_txt)
+    deep_prompt = _build_7step_deep_prompt(name, code, reg_txt, fin_txt, oh_txt, order_txt, news_txt, theme_txt, extra_doc_txt)
     deep_report = _call_gemini_report(deep_prompt)
 
     if deep_report:
