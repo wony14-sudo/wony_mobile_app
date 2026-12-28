@@ -129,8 +129,38 @@ ELLIOTT_W2_MIN_RETRACE = 0.30          # 2파 최소 되돌림 (30%, 피보나�
 ELLIOTT_W2_MAX_RETRACE = 0.65          # 2파 최대 되돌림 (65%, 피보나치 61.8% 허용오차)
 ELLIOTT_MAX_BREAKOUT_PCT = 0.05        # 1차 저항선(R1) 대비 최대 돌파 허용폭 (+5%, 고점 추격 방지)
 
+# [단기 박스권 돌파 후 익일 안착] 일봉 40봉 박스권 → 어제 거래량 돌파 양봉 → 오늘 안착 지지
+BOX_LOOKBACK_BARS = 40                 # 박스권 기간: 2봉전 기준 이전 40개 봉
+BOX_MAX_RANGE_RATIO = 0.45             # 박스권 최대 변동폭: 45% 이내
+BOX_VOL_SURGE_RATIO = 2.0              # 어제 거래량 폭발 배수: 2봉전 대비 200% 이상
+BOX_HOLD_TOLERANCE = 0.98              # 오늘 지지 허용 오차: 어제 종가 대비 -2% 이내
+
 # 백테스팅 검증 주기별 파라미터 프리셋
 CYCLE_PRESETS = {
+    "BOX_BREAKOUT_HOLD": {
+        "label": "단기 박스권 돌파 후 익일 안착 (BOX_BREAKOUT_HOLD)",
+        "desc": "40봉 박스권(변동폭 45%↓) → 어제 상단 돌파 양봉(거래량 2배↑) → 오늘 안착·지지(-2% 이내)",
+        "bar_unit": "일",
+        "resample_rule": None,
+        "leader_filter": False,
+        "box_breakout_only": True,
+        "index_ma_bars": 20,
+        "stock_ma_bars": 20,
+        "high_lookback_bars": 60,
+        "high_min_ratio": 0.90,
+        "val_scale": 0.25,
+        "vol_avg_bars": 20,
+        "vol_surge_ratio": 1.50,
+        "min_candle_strength": 0.60,
+        "rsi_period": 14,
+        "rsi_min": 55.0,
+        "rsi_max": 78.0,
+        "mom_bars": 20,
+        "trailing_trigger_pct": 0.15,
+        "trailing_low_bars": 5,
+        "hard_stop_pct": HARD_STOP_LOSS_PCT,
+        "psar_af": (0.03, 0.03, 0.25),
+    },
     "ELLIOTT_123": {
         "label": "엘리엇 1-2-3파 돌파 (ELLIOTT_123)",
         "desc": "1차 상승(+15~60%) → 2파 눌림(30~65% 되돌림) → 1차 저항선(R1) 돌파(+5% 이내, 고점추격 방지)",
@@ -1058,7 +1088,7 @@ def fetch_market_bull_status(end_date: str, cfg: dict, crypto_only: bool = False
 # 6. 단기/주기별 복합 검색식 판정 및 실전 주문 가이드 산출
 # ==============================================================================
 def bt_active(cfg: dict) -> bool:
-    return BACKTEST_MODE and bool(cfg.get("leader_filter"))
+    return BACKTEST_MODE and bool(cfg.get("leader_filter") or cfg.get("box_breakout_only"))
 
 
 def completed_bars(daily: pd.DataFrame, market: str, now: datetime) -> pd.DataFrame:
@@ -1205,6 +1235,84 @@ def check_elliott_123_breakout(daily: pd.DataFrame) -> tuple[bool, str]:
     return False, ""
 
 
+def check_box_breakout_hold(daily: pd.DataFrame) -> tuple[bool, str]:
+    """
+    단기 박스권 돌파 후 익일 안착 (일봉 기준)
+    - 0봉전(today): iloc[-1], 1봉전(yest): iloc[-2], 2봉전(prev2): iloc[-3]
+    - 박스권 구간(2봉전 ~ 41봉전, 총 40봉): iloc[-(BOX_LOOKBACK_BARS + 2):-2]
+    반환: (조건 통과 여부 Boolean, 포착 사유 요약 문자열)
+    """
+    required_cols = ["Open", "High", "Low", "Close", "Volume"]
+    if daily is None or daily.empty or not all(col in daily.columns for col in required_cols):
+        return False, ""
+
+    df = daily[required_cols].apply(pd.to_numeric, errors="coerce").dropna().sort_index()
+    if len(df) < BOX_LOOKBACK_BARS + 5:
+        return False, ""
+
+    today = df.iloc[-1]       # 0봉전 (오늘)
+    yest = df.iloc[-2]        # 1봉전 (어제)
+    prev2 = df.iloc[-3]       # 2봉전 (그제)
+    box_df = df.iloc[-(BOX_LOOKBACK_BARS + 2):-2]  # 2봉전 ~ 41봉전 (총 40봉)
+
+    # 예외 처리: 최근 3봉 가격·거래량 또는 박스권 가격에 0 이하 값이 있는 경우 제외
+    recent_bars = df.iloc[-3:]
+    if (recent_bars[required_cols] <= 0).any().any():
+        return False, ""
+    if (box_df[["Open", "High", "Low", "Close"]] <= 0).any().any():
+        return False, ""
+
+    # [조건 1] 박스권 형성 (변동폭 45% 이내)
+    box_high = float(box_df["High"].max())
+    box_low = float(box_df["Low"].min())
+    if not np.isfinite(box_high) or not np.isfinite(box_low) or box_high <= 0 or box_low <= 0:
+        return False, ""
+
+    box_range = (box_high - box_low) / box_high
+    if box_range > BOX_MAX_RANGE_RATIO:
+        return False, ""
+
+    # [조건 2] 어제(1봉전) 돌파: 양봉 + 박스 상단 돌파 + 2봉전 대비 거래량 2배 이상
+    yest_open = float(yest["Open"])
+    yest_close = float(yest["Close"])
+    yest_vol = float(yest["Volume"])
+    prev2_vol = float(prev2["Volume"])
+
+    if not (yest_close > yest_open):
+        return False, ""
+    if not (yest_close > box_high):
+        return False, ""
+    if prev2_vol <= 0:
+        return False, ""
+
+    vol_ratio = yest_vol / prev2_vol
+    if vol_ratio < BOX_VOL_SURGE_RATIO:
+        return False, ""
+
+    # [조건 3] 오늘(0봉전) 안착 및 장중 지지 (두 조건 모두 충족)
+    today_close = float(today["Close"])
+    today_low = float(today["Low"])
+    hold_floor = yest_close * BOX_HOLD_TOLERANCE
+
+    cond_close_hold = today_close >= hold_floor
+    cond_low_support = (today_low > yest_open) or (today_low >= hold_floor)
+    if not (cond_close_hold and cond_low_support):
+        return False, ""
+
+    box_range_pct = box_range * 100.0
+    today_chg_pct = (today_close / yest_close - 1.0) * 100.0
+    low_support_pct = (today_low / yest_close - 1.0) * 100.0
+
+    reason = (
+        f"단기 박스권 돌파 후 익일 안착 | "
+        f"박스권 {BOX_LOOKBACK_BARS}봉(변동폭 {box_range_pct:.1f}%) | "
+        f"어제 거래량 {vol_ratio:.2f}배 | "
+        f"오늘 종가 {today_chg_pct:+.2f}% | "
+        f"오늘 저가 지지 {low_support_pct:+.2f}%"
+    )
+    return True, reason
+
+
 def apply_weekly_psar(res: dict, daily: pd.DataFrame, market: str, cfg: dict) -> None:
     """검색 결과의 매수·매도 판정을 주봉 PSAR 기준으로 교체 (거래량·RSI·캔들 조건 없음)"""
     last = weekly_psar_state(daily).iloc[-1]
@@ -1314,6 +1422,10 @@ def evaluate_composite_screener(daily_df: pd.DataFrame, market: str, cfg: dict) 
     prev_low = float(row["Prev_Low"]) if pd.notna(row["Prev_Low"]) else np.nan
 
     is_buy = bool(row["Buy_Signal"])
+    box_ok, box_reason = False, ""
+    if cfg.get("box_breakout_only"):
+        box_ok, box_reason = check_box_breakout_hold(daily_df)
+        is_buy = box_ok
 
     # 주도주 조건 (상대강도 순위는 전체 스캔 후 판정)
     ret_leader = np.nan
@@ -1333,7 +1445,10 @@ def evaluate_composite_screener(daily_df: pd.DataFrame, market: str, cfg: dict) 
     val_label = "주간 거래대금" if cfg["resample_rule"] == "W-FRI" else f"{bar_u}간 거래대금"
 
     buy_reason = ""
-    if is_buy:
+    if cfg.get("box_breakout_only"):
+        if is_buy:
+            buy_reason = box_reason
+    elif is_buy:
         buy_reason = (
             f"Wilder PSAR({format_price(psar_px, market)}) 상향 돌파 + "
             f"{cfg['stock_ma_bars']}{bar_u}선({format_price(ma_px, market)}) 우상향 | "
@@ -1361,6 +1476,8 @@ def evaluate_composite_screener(daily_df: pd.DataFrame, market: str, cfg: dict) 
         "pct_high": round(pct_high, 1),
         "mom_pct": round(mom_pct, 2),
         "is_buy": is_buy,
+        "box_ok": box_ok,
+        "box_reason": box_reason,
         "elliott_ok": check_elliott_123_breakout(daily_df)[0],
         "elliott_reason": check_elliott_123_breakout(daily_df)[1],
         "ret_leader": float(ret_leader),
@@ -1402,6 +1519,10 @@ def _worker_scan_ticker(task: tuple):
                 res["watch_ok"] = is_watch_ok(bars, market, cfg)
                 if WEEKLY_PSAR_MODE:
                     apply_weekly_psar(res, bars, market, cfg)
+                    if cfg.get("box_breakout_only"):
+                        res["is_buy"] = bool(res.get("box_ok", False))
+                        res["buy_reason"] = res.get("box_reason", "")
+                        res["score"] = 0
                 now = get_kst_now()
                 if (market != "CRYPTO" and is_buy_confirm_window(now, market)
                         and res["live_date"] == now.strftime("%Y-%m-%d")):
@@ -1413,6 +1534,10 @@ def _worker_scan_ticker(task: tuple):
                                    max_limit_price=pre["close"] * (1 + MAX_CHASE_GAP_PCT))
                         if WEEKLY_PSAR_MODE:
                             apply_weekly_psar(pre, daily, market, cfg)
+                            if cfg.get("box_breakout_only"):
+                                pre["is_buy"] = bool(pre.get("box_ok", False))
+                                pre["buy_reason"] = pre.get("box_reason", "")
+                                pre["score"] = 0
                         res["preview"] = pre
 
             res["code"] = code
@@ -2844,7 +2969,9 @@ def run_streamlit_app():
             )
 
         active_cfg = CYCLE_PRESETS[selected_cycle]
-        if active_cfg.get("elliott_only"):
+        if active_cfg.get("box_breakout_only"):
+            st.caption(f"📋 **적용 규칙:** {active_cfg['desc']} · 시장 {active_cfg['index_ma_bars']}{active_cfg['bar_unit']}선 · -8% 손절")
+        elif active_cfg.get("elliott_only"):
             st.caption(f"📋 **적용 규칙:** {active_cfg['desc']} · 시장 20일선 · -8% 손절")
         elif WEEKLY_PSAR_MODE and bt_active(active_cfg):
             st.caption(f"📋 **적용 규칙:** 주봉 PSAR 상향 전환 · 거래대금 · 시장 20일선 · 가짜상승 점검 {FAKE_FILTER_MIN}/4 이상 · -8% 손절")
