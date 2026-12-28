@@ -131,6 +131,30 @@ ELLIOTT_MAX_BREAKOUT_PCT = 0.05        # 1차 저항선(R1) 대비 최대 돌파
 
 # 백테스팅 검증 주기별 파라미터 프리셋
 CYCLE_PRESETS = {
+    "ELLIOTT_123": {
+        "label": "엘리엇 1-2-3파 돌파 (ELLIOTT_123)",
+        "desc": "1차 상승(+15~60%) → 2파 눌림(30~65% 되돌림) → 1차 저항선(R1) 돌파(+5% 이내, 고점추격 방지)",
+        "bar_unit": "일",
+        "resample_rule": None,
+        "leader_filter": True,
+        "elliott_only": True,
+        "index_ma_bars": 20,
+        "stock_ma_bars": 20,
+        "high_lookback_bars": 60,
+        "high_min_ratio": 0.90,
+        "val_scale": 0.25,             # 일간 거래대금 (주식 50억, ETF 12.5억, 코인 50억)
+        "vol_avg_bars": 20,
+        "vol_surge_ratio": 1.50,
+        "min_candle_strength": 0.60,
+        "rsi_period": 14,
+        "rsi_min": 55.0,
+        "rsi_max": 78.0,
+        "mom_bars": 20,
+        "trailing_trigger_pct": 0.15,  # +15% 도달 시 트레일링 가동
+        "trailing_low_bars": 5,        # 직전 5거래일 최저가 이탈 시 익절
+        "hard_stop_pct": HARD_STOP_LOSS_PCT,
+        "psar_af": (0.03, 0.03, 0.25),
+    },
     "1D_SWING": {
         "label": "단기 일봉 스윙 (1D_SWING)",
         "desc": "매일 종가임박 판정 / 20일선·60일신고가 / +15% 후 5일저가 트레일링",
@@ -154,28 +178,6 @@ CYCLE_PRESETS = {
         "hard_stop_pct": HARD_STOP_LOSS_PCT,
         "psar_af": (0.03, 0.03, 0.25),
     },
-    "1D_SCALED": {
-        "label": "비율 환산 일봉 (1D_SCALED)",
-        "desc": "매일 판정 / 기존 주봉 지표의 5배 일수(50일선·100일선·250일신고가) 적용",
-        "bar_unit": "일",
-        "resample_rule": None,
-        "index_ma_bars": 50,
-        "stock_ma_bars": 100,
-        "high_lookback_bars": 250,
-        "high_min_ratio": 0.85,
-        "val_scale": 0.20,
-        "vol_avg_bars": 50,
-        "vol_surge_ratio": 1.30,
-        "min_candle_strength": 0.60,
-        "rsi_period": 14,
-        "rsi_min": 55.0,
-        "rsi_max": 78.0,
-        "mom_bars": 60,
-        "trailing_trigger_pct": 0.25,
-        "trailing_low_bars": 10,
-        "hard_stop_pct": HARD_STOP_LOSS_PCT,
-        "psar_af": (0.025, 0.025, 0.25),
-    },
     "2D": {
         "label": "2일봉 스윙 (2D)",
         "desc": "2일 단위 캔들 / 30봉선·90봉신고가 / +20% 후 4봉저가 트레일링",
@@ -195,28 +197,6 @@ CYCLE_PRESETS = {
         "mom_bars": 25,
         "trailing_trigger_pct": 0.20,
         "trailing_low_bars": 4,
-        "hard_stop_pct": HARD_STOP_LOSS_PCT,
-        "psar_af": (0.025, 0.025, 0.25),
-    },
-    "3D": {
-        "label": "3일봉 스윙 (3D)",
-        "desc": "3일 단위 캔들 / 25봉선·70봉신고가 / +22% 후 3봉저가 트레일링",
-        "bar_unit": "봉(3일)",
-        "resample_rule": "3D",
-        "index_ma_bars": 15,
-        "stock_ma_bars": 25,
-        "high_lookback_bars": 70,
-        "high_min_ratio": 0.86,
-        "val_scale": 0.60,
-        "vol_avg_bars": 12,
-        "vol_surge_ratio": 1.35,
-        "min_candle_strength": 0.60,
-        "rsi_period": 14,
-        "rsi_min": 55.0,
-        "rsi_max": 78.0,
-        "mom_bars": 18,
-        "trailing_trigger_pct": 0.22,
-        "trailing_low_bars": 3,
         "hard_stop_pct": HARD_STOP_LOSS_PCT,
         "psar_af": (0.025, 0.025, 0.25),
     },
@@ -342,7 +322,7 @@ BAR_ANCHOR = pd.Timestamp("2000-01-03")  # 2일·3일봉 묶음의 고정 기준
 
 def resample_bars(daily_df: pd.DataFrame, rule: str, agg: dict) -> pd.DataFrame:
     """일봉을 상위 주기 봉으로 변환. N일봉은 고정 기준일로 묶어 매일 동일한 구성을 유지"""
-    if rule not in ("2D", "3D"):
+    if rule != "2D":
         return daily_df.resample(rule).agg(agg).dropna()
     keys = (daily_df.index.normalize() - BAR_ANCHOR).days // int(rule[0])
     bars = daily_df.assign(_date=daily_df.index).groupby(keys).agg({**agg, "_date": "last"})
@@ -2549,8 +2529,8 @@ def execute_full_scan(
                 r["buy_reason"] += (f" | {LEADER_RS_BARS}일 수익률 {r['ret_leader']:+.1%} "
                                     f"(상위 {max(0.1, (1 - pct) * 100):.1f}%)")
 
-    # 엘리엇 파동 1-2-3파 돌파 필터 (토글 활성화 시 적용)
-    if use_elliott_filter:
+    # 엘리엇 파동 1-2-3파 돌파 필터 (매매주기 ELLIOTT_123 선택 시 또는 CLI --elliott 시 적용)
+    if use_elliott_filter or cfg.get("elliott_only", False):
         for r in buy_map.values():
             if r["is_buy"] and not r.get("elliott_ok", False):
                 r["is_buy"] = False
@@ -2864,7 +2844,9 @@ def run_streamlit_app():
             )
 
         active_cfg = CYCLE_PRESETS[selected_cycle]
-        if WEEKLY_PSAR_MODE and bt_active(active_cfg):
+        if active_cfg.get("elliott_only"):
+            st.caption(f"📋 **적용 규칙:** {active_cfg['desc']} · 시장 20일선 · -8% 손절")
+        elif WEEKLY_PSAR_MODE and bt_active(active_cfg):
             st.caption(f"📋 **적용 규칙:** 주봉 PSAR 상향 전환 · 거래대금 · 시장 20일선 · 가짜상승 점검 {FAKE_FILTER_MIN}/4 이상 · -8% 손절")
         else:
             st.caption(f"📋 **적용 규칙:** {active_cfg['desc']}")
@@ -2887,11 +2869,6 @@ def run_streamlit_app():
             allow_dup = st.toggle("🔁 이미 알림 보낸 종목 재발송", value=False)
             skip_ai_pass = st.toggle("🚫 AI [패스] 판정 종목 알림 제외", value=SKIP_AI_PASS_ALERTS)
             enable_dart_5step = st.toggle("📑 [추적 매수] DART 5단계 심층 리포트 자동 발송", value=ENABLE_DART_5STEP_REPORT)
-            use_elliott = st.toggle(
-                "🌊 엘리엇 1-2-3파 돌파 필터 (고점추격 방지)",
-                value=ENABLE_ELLIOTT_FILTER,
-                help="1차 상승(+15~60%) → 2파 눌림(30~65% 되돌림) → 1차 저항선(R1) 돌파(+5% 이내) 종목만 포착합니다.",
-            )
 
         @st.fragment
         def scanner_fragment():
@@ -2931,7 +2908,7 @@ def run_streamlit_app():
                         enforce_confirm_window=enforce_confirm,
                         is_manual_scan=manual_clicked,
                         progress_callback=lambda p: prog_bar.progress(p),
-                        use_elliott_filter=use_elliott,
+                        use_elliott_filter=active_cfg.get("elliott_only", False),
                     )
                     scan_res["skip_ai_pass"] = skip_ai_pass
                     scan_res["enable_dart_5step"] = enable_dart_5step
