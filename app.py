@@ -3416,8 +3416,9 @@ def run_streamlit_app():
                 value=True,
                 help="거짓 돌파 방지를 위해 주식·ETF는 14:50~15:19, 코인은 08:30~08:58에만 신규 매수를 확정합니다. 그 외 시간엔 보유종목 손절·익절만 감시합니다.",
             )
-            st.caption(
-                f"📊 **{active_cfg['index_ma_bars']}{active_cfg['bar_unit']}선 시장 추세 필터:** 항상 적용 (ON/OFF 해제됨)"
+            use_bull = st.toggle(
+                f"📊 {active_cfg['index_ma_bars']}{active_cfg['bar_unit']}선 시장 추세 필터",
+                value=True,
             )
         with c_opt2:
             intra_stop = st.toggle("🛡️ 장중 칼손절(-8% / -12%) 감지", value=INTRADAY_HARD_STOP)
@@ -3447,20 +3448,6 @@ def run_streamlit_app():
             if sess["etf_lp_gap"]:
                 st.caption("⚠️ 현재 시간대는 국내 ETF LP 호가 의무 면제 구간(09:00~09:05, 15:20~15:30)이므로 ETF 신규 매수가 자동 보류됩니다.")
 
-            if not st.session_state.get("last_scan_result"):
-                try:
-                    _cur_bull = fetch_market_bull_status(now_kst.strftime("%Y-%m-%d"), active_cfg, live=True)
-                    _idx_lbl = "20주선" if selected_cycle == "ETF_ROTATION_2TRACK" else f"{active_cfg.get('index_ma_bars', 20)}{active_cfg.get('bar_unit', '일')}선"
-                    _mkt_line = (
-                        f"일반(KOSPI {'🟢ON' if _cur_bull.get('KOSPI') else '🔴OFF'} / KOSDAQ {'🟢ON' if _cur_bull.get('KOSDAQ') else '🔴OFF'}) · "
-                        f"연금(ETF {'🟢ON' if _cur_bull.get('ETF') else '🔴OFF'}) · "
-                        f"업비트(BTC {'🟢ON' if _cur_bull.get('CRYPTO') else '🔴OFF'}) · "
-                        f"미국(S&P500 {'🟢ON' if _cur_bull.get('US_SP') else '🔴OFF'} / 나스닥 {'🟢ON' if _cur_bull.get('US_NQ') else '🔴OFF'})"
-                    )
-                    st.info(f"**시장 추세({_idx_lbl}):** {_mkt_line}")
-                except Exception:
-                    pass
-
             manual_clicked = st.button("🚀 지금 즉시 전체 계좌 수동 검색", type="primary", use_container_width=True)
 
             run_mode_label = f"수동 전체 스캔 [{selected_cycle}]"
@@ -3472,7 +3459,7 @@ def run_streamlit_app():
                         st.session_state["holdings"],
                         cycle_mode=selected_cycle,
                         top_n_per_account=top_n_choice,
-                        use_bull_filter=True,
+                        use_bull_filter=use_bull,
                         intraday_hard_stop=intra_stop,
                         enforce_confirm_window=enforce_confirm,
                         is_manual_scan=manual_clicked,
