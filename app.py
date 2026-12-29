@@ -1,5 +1,6 @@
 import argparse
 import base64
+import csv
 import io
 import json
 import os
@@ -135,8 +136,67 @@ BOX_MAX_RANGE_RATIO = 0.45             # 박스권 최대 변동폭: 45% 이내
 BOX_VOL_SURGE_RATIO = 2.0              # 어제 거래량 폭발 배수: 2봉전 대비 200% 이상
 BOX_HOLD_TOLERANCE = 0.98              # 오늘 지지 허용 오차: 어제 종가 대비 -2% 이내
 
+# [별도 ETF 데이터 파일] 삽입·삭제·테마 분류는 etf_universe.csv 에서 직접 관리
+ETF_UNIVERSE_FILE = "etf_universe.csv"
+ETF_UNIVERSE_COLUMNS = ["code", "name", "region", "theme", "role", "enabled", "note"]
+DEFAULT_ROTATION_DEFENSE_ETF_CODE = "411060"  # CSV에 role=defense 항목이 없을 때 기본값
+
+# [ETF 투트랙 순환·초입집중 + 4중 방어 파라미터]
+ROT_TRACK_A_DRAWDOWN = -0.20            # 트랙A: 252일 고가 대비 -20% 이하
+ROT_TRACK_A_VOL_MULT = 1.20             # 트랙A: 최근 5일 거래대금 ≥ 직전 20일 × 1.2배
+ROT_BOX_LOOKBACK_DAYS = 40              # 트랙B: 40거래일 베이스 박스권
+ROT_BOX_MAX_RANGE = 0.45                # 트랙B: 박스 변동폭 45% 이내
+ROT_HIGH_252_MIN_RATIO = 0.85           # 트랙B: 252일 고가의 85% 이상
+ROT_HIGH_252_MAX_RATIO = 0.96           # 트랙B: 252일 고가의 96% 이하
+ROT_MAX_BREAKOUT_PCT = 0.05             # 트랙B: 박스 상단 돌파 +5% 이내
+ROT_RS_SHORT_BARS = 60                  # 60일 상대강도
+ROT_RS_LONG_BARS = 120                  # 120일 상대강도
+ROT_RS_SHORT_PCT = 0.75                 # 60일 RS 상위 25% 이상
+ROT_RS_LONG_MIN_PCT = 0.45              # 120일 RS 중위권 이상
+ROT_RS_LONG_MAX_PCT = 0.95              # 120일 RS 최상위 과열 제외
+ROT_VOL_SURGE_RATIO = 1.50              # 최근 5일 거래대금 ≥ 직전 20일 × 1.5배
+ROT_MAX_DISPARITY_20 = 0.10             # 20일선 이격 +10% 초과 제외
+ROT_MAX_DISPARITY_120 = 0.20            # 120일선 이격 +20% 초과 제외
+ROT_MAX_WEEKLY_RSI = 75.0               # 주간 RSI(14) 75 이상 과열 제외
+ROT_TRACK_B_MIN_SCORE = 3               # 테마 맵 사용 시 4개 중 3개 이상
+ROT_MIN_CLUSTER_COUNT = 2               # 동일 테마 동시 강세 최소 종목 수
+
+ROT_CLOSE_STOP_1 = -0.08                # 1차 방어: 종가 -8% → 50% 축소
+ROT_CLOSE_STOP_2 = -0.12                # 2차 방어: 종가/장중 -12% → 긴급 정리
+ROT_TIME_STOP_DAYS = 35                 # 시간 손절: 진입 후 35거래일(약 7주)
+ROT_TIME_STOP_BAND = 0.03               # -3% ~ +3% 정체 구간
+ROT_TIME_STOP_RS_PCT = 0.50             # 120일 RS 하위 50% 미만
+ROT_INDEX_WEEK_MA = 20                  # 지수 20주선 방어 필터
+ROT_TRAIL_TRIGGER_PCT = 0.25            # +25% 도달 후 일봉 20일선 이탈 익절
+
 # 백테스팅 검증 주기별 파라미터 프리셋
 CYCLE_PRESETS = {
+    "ETF_ROTATION_2TRACK": {
+        "label": "ETF 투트랙 순환·초입집중 (ETF_ROTATION_2TRACK)",
+        "desc": "etf_universe.csv 등록 ETF 전용 | 트랙B(박스돌파·60일RS상위25%·거래대금1.5배·이격과열제외) + 트랙A(252일-20%↑ 주봉전환) | 20주선 방어·종가-8%절반/-12%·주봉PSAR전량·7주시간손절",
+        "bar_unit": "일",
+        "resample_rule": None,
+        "leader_filter": False,
+        "box_breakout_only": False,
+        "elliott_only": False,
+        "etf_rotation_only": True,
+        "index_ma_bars": 20,
+        "stock_ma_bars": 20,           # 100이면 신규 상장 ETF 보유분이 감시에서 빠짐 (매수는 130봉 별도 요구)
+        "high_lookback_bars": 252,
+        "high_min_ratio": 0.80,
+        "val_scale": 0.25,
+        "vol_avg_bars": 20,
+        "vol_surge_ratio": ROT_VOL_SURGE_RATIO,
+        "min_candle_strength": 0.50,
+        "rsi_period": 14,
+        "rsi_min": 45.0,
+        "rsi_max": 75.0,
+        "mom_bars": 60,
+        "trailing_trigger_pct": ROT_TRAIL_TRIGGER_PCT,
+        "trailing_low_bars": 10,
+        "hard_stop_pct": ROT_CLOSE_STOP_1,
+        "psar_af": WEEKLY_PSAR_AF,
+    },
     "BOX_BREAKOUT_HOLD": {
         "label": "단기 박스권 돌파 후 익일 안착 (BOX_BREAKOUT_HOLD)",
         "desc": "40봉 박스권(변동폭 45%↓) → 어제 상단 돌파 양봉(거래량 2배↑) → 오늘 안착·지지(-2% 이내)",
@@ -322,7 +382,7 @@ def is_buy_confirm_window(now_kst: datetime, market: str, cycle_mode: str = DEFA
 
     if now_kst.weekday() >= 5:
         return False
-    if cycle_mode == "W-FRI" and now_kst.weekday() != 4:
+    if cycle_mode in ("W-FRI", "ETF_ROTATION_2TRACK") and now_kst.weekday() != 4:
         return False
 
     if market == "ETF":
@@ -596,11 +656,11 @@ def load_pension_account_etfs(min_marcap: int, exclude_lev_inv: bool = EXCLUDE_L
         if resp.status_code == 200:
             items = resp.json().get("result", {}).get("etfItemList", [])
             for item in items:
-                code = str(item.get("itemcode", "")).strip().zfill(6)
+                code = str(item.get("itemcode", "")).strip().upper().zfill(6)
                 name = str(item.get("itemname", "")).strip()
                 marcap_eok = float(item.get("marketSum", 0) or 0)
                 marcap = marcap_eok * 1e8
-                if code.isdigit() and marcap >= min_marcap:
+                if re.fullmatch(r"[0-9A-Z]{6}", code) and marcap >= min_marcap:
                     records.append({
                         "Code": code,
                         "Name": name,
@@ -620,6 +680,111 @@ def load_pension_account_etfs(min_marcap: int, exclude_lev_inv: bool = EXCLUDE_L
         df = df[~df["Name"].apply(lambda x: any(kw in x.upper() for kw in banned_keywords))].copy()
 
     return df.drop_duplicates(subset=["Code"]).reset_index(drop=True)
+
+
+def load_etf_universe_raw_df(path: str = ETF_UNIVERSE_FILE) -> pd.DataFrame:
+    """별도 ETF 데이터 파일(CSV) 전체 행 로드 (UI 편집용 · enabled=N 포함)"""
+    if not os.path.exists(path):
+        return pd.DataFrame(columns=ETF_UNIVERSE_COLUMNS)
+    # 엑셀에서 'CSV(쉼표)'로 저장하면 CP949가 되므로 두 인코딩을 모두 시도
+    for enc in ("utf-8-sig", "cp949"):
+        try:
+            with open(path, "r", encoding=enc, newline="") as f:
+                raw_rows = list(csv.DictReader(f))
+            return pd.DataFrame(normalize_etf_rows(raw_rows), columns=ETF_UNIVERSE_COLUMNS)
+        except UnicodeDecodeError:
+            continue
+        except Exception:
+            break
+    return pd.DataFrame(columns=ETF_UNIVERSE_COLUMNS)
+
+
+def normalize_etf_rows(raw_rows: list) -> list[dict]:
+    """코드·역할·활성 여부 표준화 (빈 값 제거, 중복 코드는 마지막 행 우선)"""
+    result = {}
+    for raw in raw_rows:
+        def text(key, default=""):
+            v = raw.get(key)
+            if v is None or (isinstance(v, float) and np.isnan(v)):
+                return default
+            return str(v).strip() or default
+
+        code = re.sub(r"\s+", "", text("code")).upper()
+        if not code:
+            continue
+        code = code.zfill(6)  # 엑셀이 지운 앞자리 0 복원
+        if not re.fullmatch(r"[0-9A-Z]{6}", code):
+            continue
+        role = text("role", "theme").lower()
+        enabled = text("enabled", "Y").upper()
+        result.pop(code, None)
+        result[code] = {
+            "code": code,
+            "name": text("name"),
+            "region": text("region", "국내"),
+            "theme": text("theme"),
+            "role": role if role in ("theme", "core", "defense") else "theme",
+            "enabled": "Y" if enabled in ("Y", "YES", "1", "TRUE", "O") else "N",
+            "note": text("note"),
+        }
+    return list(result.values())
+
+
+def save_etf_universe_raw_df(df: pd.DataFrame, path: str = ETF_UNIVERSE_FILE) -> int:
+    """UI에서 수정한 ETF 목록을 UTF-8 BOM CSV(엑셀 호환)로 저장하고 유효 건수를 반환"""
+    clean_rows = normalize_etf_rows(df.to_dict("records")) if df is not None else []
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=ETF_UNIVERSE_COLUMNS)
+        writer.writeheader()
+        writer.writerows(clean_rows)
+    return len(clean_rows)
+
+
+def load_managed_etf_universe(
+    path: str = ETF_UNIVERSE_FILE,
+    exclude_lev_inv: bool = EXCLUDE_LEVERAGED_INVERSE_ETF,
+) -> pd.DataFrame:
+    """
+    [연금계좌 스캔 전용] etf_universe.csv 에 등록되고 enabled=Y 인 ETF만 반환.
+    파일이 없거나 비어 있으면 빈 DataFrame을 반환(네이버 전체 ETF로 임의 확장하지 않음).
+    """
+    columns = ["Code", "Name", "Market", "Account", "Marcap", "Theme", "Role", "Region"]
+    raw_df = load_etf_universe_raw_df(path)
+    active = raw_df[raw_df["enabled"] == "Y"]
+    if active.empty:
+        print(f"[경고] {path} 에 활성 ETF가 없어 ETF 스캔을 건너뜁니다.")
+        return pd.DataFrame(columns=columns)
+
+    # 종목명이 비어 있는 행 및 순자산총액(Marcap)은 네이버 전체 목록에서 보조 조회
+    meta_map = {}
+    try:
+        naver_all = load_pension_account_etfs(0, exclude_lev_inv=False)
+        for row in naver_all.itertuples(index=False):
+            meta_map[str(row.Code).upper()] = (str(row.Name), float(row.Marcap))
+    except Exception:
+        pass
+
+    records = []
+    banned_keywords = ("레버리지", "인버스", "2X", "곱버스", "선물인버스")
+    for row in active.itertuples(index=False):
+        nv_name, nv_marcap = meta_map.get(row.code, ("", 0.0))
+        final_name = row.name or nv_name or row.code
+        if exclude_lev_inv and any(kw in final_name.upper() for kw in banned_keywords):
+            continue
+        records.append({
+            "Code": row.code, "Name": final_name, "Market": "ETF", "Account": "연금계좌",
+            "Marcap": nv_marcap, "Theme": row.theme, "Role": row.role, "Region": row.region,
+        })
+    return pd.DataFrame(records, columns=columns)
+
+
+def get_managed_etf_maps() -> tuple[dict[str, str], str]:
+    """etf_universe.csv 기준 테마 동시성 매핑({code: theme})과 방어 자산 코드 반환"""
+    raw_df = load_etf_universe_raw_df()
+    active = raw_df[raw_df["enabled"] == "Y"]
+    theme_map = {r.code: r.theme for r in active.itertuples(index=False) if r.role == "theme" and r.theme}
+    defs = active[active["role"] == "defense"]["code"].tolist()
+    return theme_map, (defs[0] if defs else DEFAULT_ROTATION_DEFENSE_ETF_CODE)
 
 
 def load_upbit_account_cryptos() -> pd.DataFrame:
@@ -1077,6 +1242,20 @@ def fetch_market_bull_status(end_date: str, cfg: dict, crypto_only: bool = False
             except Exception:
                 status[mkt] = False
 
+    if not crypto_only and cfg.get("etf_rotation_only"):
+        w_start = (pd.Timestamp(end_date) - timedelta(days=400)).strftime("%Y-%m-%d")
+        for mkt, sym in [("KOSPI", "KS11"), ("US_SP", "US500")]:
+            try:
+                daily = fdr.DataReader(sym, w_start, end_date)
+                if bt_active(cfg) and not live:
+                    daily = completed_bars(daily, mkt, get_kst_now())
+                w_close = resample_bars(daily, "W-FRI", {"Close": "last"})["Close"]
+                status[mkt] = bool(len(w_close) >= ROT_INDEX_WEEK_MA
+                                   and w_close.iloc[-1] > w_close.rolling(ROT_INDEX_WEEK_MA).mean().iloc[-1])
+            except Exception:
+                status[mkt] = False
+        status["ETF"] = bool(status["KOSPI"] or status["US_SP"])
+
     btc_daily = fetch_upbit_daily("KRW-BTC", fetch_start, end_date)
     status["CRYPTO"] = _check_bull(completed_bars(btc_daily, "CRYPTO", get_kst_now())
                                    if bt_active(cfg) and not btc_daily.empty else btc_daily)
@@ -1088,7 +1267,8 @@ def fetch_market_bull_status(end_date: str, cfg: dict, crypto_only: bool = False
 # 6. 단기/주기별 복합 검색식 판정 및 실전 주문 가이드 산출
 # ==============================================================================
 def bt_active(cfg: dict) -> bool:
-    return BACKTEST_MODE and bool(cfg.get("leader_filter") or cfg.get("box_breakout_only"))
+    return BACKTEST_MODE and bool(
+        cfg.get("leader_filter") or cfg.get("box_breakout_only") or cfg.get("etf_rotation_only"))
 
 
 def completed_bars(daily: pd.DataFrame, market: str, now: datetime) -> pd.DataFrame:
@@ -1313,6 +1493,87 @@ def check_box_breakout_hold(daily: pd.DataFrame) -> tuple[bool, str]:
     return True, reason
 
 
+def evaluate_etf_rotation_2track(daily: pd.DataFrame) -> tuple[bool, str, dict]:
+    """etf_universe.csv 개별 종목 투트랙(트랙A 저점매집 / 트랙B 강세초입) 1차 판정"""
+    required_cols = ["Open", "High", "Low", "Close", "Volume"]
+    if daily is None or daily.empty or not all(col in daily.columns for col in required_cols):
+        return False, "", {}
+    df = daily[required_cols].apply(pd.to_numeric, errors="coerce").dropna().sort_index()
+    if len(df) < 130 or (df.tail(5)[["Open", "High", "Low", "Close"]] <= 0).any().any():
+        return False, "", {}
+
+    close = float(df["Close"].iloc[-1])
+    ma20 = float(df["Close"].rolling(20).mean().iloc[-1])
+    ma120 = float(df["Close"].rolling(120).mean().iloc[-1])
+    high_252 = float(df["High"].tail(252).max())
+    if ma20 <= 0 or ma120 <= 0 or close <= 0 or high_252 <= 0:
+        return False, "", {}
+
+    drawdown_252 = (close / high_252) - 1.0
+    high_ratio_252 = close / high_252
+    disp_20 = (close / ma20) - 1.0
+    disp_120 = (close / ma120) - 1.0
+    ret_60 = float(df["Close"].pct_change(ROT_RS_SHORT_BARS).iloc[-1])
+    ret_120 = float(df["Close"].pct_change(ROT_RS_LONG_BARS).iloc[-1])
+
+    tv = df["Close"] * df["Volume"]
+    tv_prev20 = float(tv.iloc[-25:-5].mean())
+    tv_ratio = float(tv.tail(5).mean()) / tv_prev20 if tv_prev20 > 0 else 0.0
+
+    w_df = resample_bars(df, "W-FRI", {
+        "Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"
+    })
+    w_ma20_ser = w_df["Close"].rolling(20).mean()
+    w_ma20 = float(w_ma20_ser.iloc[-1]) if len(w_ma20_ser) else np.nan
+    w_rsi = float(calculate_rsi(w_df["Close"], 14).iloc[-1]) if len(w_df) >= 16 else np.nan
+
+    w_buy = bool(weekly_psar_state(df).iloc[-1]["buy"])
+    w_recover_ma20 = bool(
+        len(w_ma20_ser) >= 21 and pd.notna(w_ma20_ser.iloc[-2])
+        and w_df["Close"].iloc[-2] <= w_ma20_ser.iloc[-2]
+        and w_df["Close"].iloc[-1] > w_ma20
+    )
+
+    in_box_breakout = False
+    box_df = df.iloc[-(ROT_BOX_LOOKBACK_DAYS + 5):-5]
+    box_high, box_low = float(box_df["High"].max()), float(box_df["Low"].min())
+    if box_high > 0 and box_low > 0:
+        in_box_breakout = bool(
+            ((box_high - box_low) / box_high) <= ROT_BOX_MAX_RANGE
+            and box_high < close <= box_high * (1.0 + ROT_MAX_BREAKOUT_PCT)
+        )
+
+    cond_base = bool(in_box_breakout or (ROT_HIGH_252_MIN_RATIO <= high_ratio_252 <= ROT_HIGH_252_MAX_RATIO))
+    cond_vol_b = bool(tv_ratio >= ROT_VOL_SURGE_RATIO)
+    cond_trend_b = bool(close > ma20 and close > ma120 and (pd.isna(w_ma20) or close > w_ma20))
+    not_overheated = bool(
+        disp_20 <= ROT_MAX_DISPARITY_20
+        and disp_120 <= ROT_MAX_DISPARITY_120
+        and (pd.isna(w_rsi) or w_rsi < ROT_MAX_WEEKLY_RSI)
+    )
+    # 최소 거래대금 (ETF 일간 12.5억) 미달 종목은 매수 제외
+    liquid = bool(tv.tail(5).mean() >= BASE_MIN_VAL_ETF * 0.25)
+    track_a_ok = bool(liquid and drawdown_252 <= ROT_TRACK_A_DRAWDOWN and (w_buy or w_recover_ma20)
+                      and tv_ratio >= ROT_TRACK_A_VOL_MULT)
+    track_b_pre = bool(liquid and not_overheated and cond_trend_b)
+
+    meta = {
+        "track_a_ok": track_a_ok, "track_b_pre": track_b_pre,
+        "cond_base": cond_base, "cond_vol_b": cond_vol_b,
+        "drawdown_252": round(drawdown_252 * 100.0, 1),
+        "disp_20": round(disp_20 * 100.0, 1), "disp_120": round(disp_120 * 100.0, 1),
+        "tv_ratio": round(tv_ratio, 2),
+        "w_rsi": round(w_rsi, 1) if pd.notna(w_rsi) else np.nan,
+        "ret_60": ret_60, "ret_120": ret_120, "score": 0,
+    }
+    reason = (
+        f"[트랙A-저점매집] 252일 고가대비 {drawdown_252*100:.1f}% | "
+        f"주봉 {'PSAR전환' if w_buy else '20주선회복'} | 거래대금 {tv_ratio:.2f}배"
+        if track_a_ok else ""
+    )
+    return bool(track_a_ok or track_b_pre), reason, meta
+
+
 def apply_weekly_psar(res: dict, daily: pd.DataFrame, market: str, cfg: dict) -> None:
     """검색 결과의 매수·매도 판정을 주봉 PSAR 기준으로 교체 (거래량·RSI·캔들 조건 없음)"""
     last = weekly_psar_state(daily).iloc[-1]
@@ -1423,9 +1684,13 @@ def evaluate_composite_screener(daily_df: pd.DataFrame, market: str, cfg: dict) 
 
     is_buy = bool(row["Buy_Signal"])
     box_ok, box_reason = False, ""
+    rot_ok, rot_reason, rot_meta = False, "", {}
     if cfg.get("box_breakout_only"):
         box_ok, box_reason = check_box_breakout_hold(daily_df)
         is_buy = box_ok
+    elif cfg.get("etf_rotation_only"):
+        rot_ok, rot_reason, rot_meta = evaluate_etf_rotation_2track(daily_df)
+        is_buy = rot_ok
 
     # 주도주 조건 (상대강도 순위는 전체 스캔 후 판정)
     ret_leader = np.nan
@@ -1448,6 +1713,8 @@ def evaluate_composite_screener(daily_df: pd.DataFrame, market: str, cfg: dict) 
     if cfg.get("box_breakout_only"):
         if is_buy:
             buy_reason = box_reason
+    elif cfg.get("etf_rotation_only"):
+        buy_reason = rot_reason
     elif is_buy:
         buy_reason = (
             f"Wilder PSAR({format_price(psar_px, market)}) 상향 돌파 + "
@@ -1478,6 +1745,13 @@ def evaluate_composite_screener(daily_df: pd.DataFrame, market: str, cfg: dict) 
         "is_buy": is_buy,
         "box_ok": box_ok,
         "box_reason": box_reason,
+        "rot_ok": rot_ok,
+        "rot_reason": rot_reason,
+        "rot_meta": rot_meta,
+        "rot_score": int(rot_meta.get("score", 0)),
+        "rot_ret60": float(rot_meta.get("ret_60", np.nan)),
+        "rot_ret120": float(rot_meta.get("ret_120", np.nan)),
+        "rot_rs120_pct": np.nan,
         "elliott_ok": check_elliott_123_breakout(daily_df)[0],
         "elliott_reason": check_elliott_123_breakout(daily_df)[1],
         "ret_leader": float(ret_leader),
@@ -1523,8 +1797,13 @@ def _worker_scan_ticker(task: tuple):
                         res["is_buy"] = bool(res.get("box_ok", False))
                         res["buy_reason"] = res.get("box_reason", "")
                         res["score"] = 0
+                    elif cfg.get("etf_rotation_only"):
+                        res["is_buy"] = bool(res.get("rot_ok", False))
+                        res["buy_reason"] = res.get("rot_reason", "")
+                        res["score"] = int(res.get("rot_score", 0))
                 now = get_kst_now()
-                if (market != "CRYPTO" and is_buy_confirm_window(now, market)
+                win_cycle = "ETF_ROTATION_2TRACK" if cfg.get("etf_rotation_only") else DEFAULT_CYCLE_MODE
+                if (market != "CRYPTO" and is_buy_confirm_window(now, market, win_cycle)
                         and res["live_date"] == now.strftime("%Y-%m-%d")):
                     pre = evaluate_composite_screener(daily, market, cfg)
                     if pre is not None:
@@ -1538,6 +1817,10 @@ def _worker_scan_ticker(task: tuple):
                                 pre["is_buy"] = bool(pre.get("box_ok", False))
                                 pre["buy_reason"] = pre.get("box_reason", "")
                                 pre["score"] = 0
+                            elif cfg.get("etf_rotation_only"):
+                                pre["is_buy"] = bool(pre.get("rot_ok", False))
+                                pre["buy_reason"] = pre.get("rot_reason", "")
+                                pre["score"] = int(pre.get("rot_score", 0))
                         res["preview"] = pre
 
             res["code"] = code
@@ -2335,6 +2618,7 @@ def select_watch_picks(buy_map, bull_status, holdings, buy_recs, now):
 def evaluate_holdings_backtest(holdings, scanned_map, fetch_start, end_date, cfg):
     """최종 확정 백테스트 청산 규칙: 종가 -8% 손절 → +25% 후 20일선 이탈 익절 → 주봉 PSAR 이탈(다음 시가)"""
     sells, keeps = [], []
+    defense_code = get_managed_etf_maps()[1] if cfg.get("etf_rotation_only") else ""
     for h in holdings:
         account = h["account"]
         market = h.get("market", account_market(account))
@@ -2361,7 +2645,36 @@ def evaluate_holdings_backtest(holdings, scanned_map, fetch_start, end_date, cfg
         sell_type = reason = ""
 
         # 1) 종가 기준 -8% 칼손절 (장중 저가 대신 종가 사용)
-        if USE_CLOSE_STOP:
+        if cfg.get("etf_rotation_only"):
+            stop_12 = entry * (1 + ROT_CLOSE_STOP_2)
+            live_after_entry = bool(entry_date and info["live_date"] >= entry_date)
+            days_held = len(since) if entry_date else 0
+            ret_close = close_px / entry - 1.0
+            rs120_pct = info.get("rot_rs120_pct", np.nan)
+
+            if close_px <= stop_12 or (live_after_entry and info["live_low"] <= stop_12):
+                sell_type = "EMERGENCY_12"
+                reason = (f"[긴급방어(-12%)] 현재 {format_price(px, market)} / 손절선 {format_price(stop_12, market)} "
+                          f"→ 즉시 50%↑ 축소 및 잔여 정리 검토 (대피: {defense_code})")
+            elif armed and not np.isnan(ma20_val) and close_px < ma20_val:
+                sell_type = "TRAILING"
+                reason = (f"[트레일링 익절] +25% 후 종가({format_price(close_px, market)}) < "
+                          f"{TRAIL_MA_BARS}일선({format_price(ma20_val, market)}) → 본진 익절")
+            elif info.get("week_date", "") >= entry_date and len(since) and info["sell_close"] < info["sell_psar"]:
+                sell_type = "PSAR"
+                reason = (f"[2차방어(주봉 PSAR 이탈)] 주간 종가 {format_price(info['sell_close'], market)} "
+                          f"→ 잔여 전량 정리 (대피: {defense_code})")
+            elif close_px <= stop:
+                sell_type = "STOP_50"
+                reason = (f"[1차방어(종가 -8%)] 종가 {format_price(close_px, market)} ≤ {format_price(stop, market)} "
+                          f"→ 보유량 50% 선축소, 1회 알림 (잔여는 주봉 PSAR 대기)")
+            elif (days_held >= ROT_TIME_STOP_DAYS
+                  and -ROT_TIME_STOP_BAND <= ret_close <= ROT_TIME_STOP_BAND
+                  and pd.notna(rs120_pct) and rs120_pct < ROT_TIME_STOP_RS_PCT):
+                sell_type = "TIME_STOP_50"
+                reason = (f"[시간손절({days_held}거래일)] 정체({ret_close*100:+.1f}%) + "
+                          f"120일 RS 백분위 {rs120_pct*100:.0f}% → 50% 정리 후 강세초입 교체, 1회 알림")
+        elif USE_CLOSE_STOP:
             if close_px <= stop:
                 sell_type = "STOP"
                 reason = f"[종가손절(-8%)] 종가 {format_price(close_px, market)} ≤ 손절가 {format_price(stop, market)} → 다음 시가 매도"
@@ -2374,7 +2687,7 @@ def evaluate_holdings_backtest(holdings, scanned_map, fetch_start, end_date, cfg
                 reason = f"[손절 누락] 매수 후 손절가 {format_price(stop, market)} 이탈 이력 → 즉시 매도 점검"
 
         # 2) 트레일링 익절 (+25% 도달 후 일봉 20일선 하향 이탈)
-        if not sell_type and WEEKLY_PSAR_MODE:
+        if not sell_type and WEEKLY_PSAR_MODE and not cfg.get("etf_rotation_only"):
             if armed and not np.isnan(ma20_val) and close_px < ma20_val:
                 sell_type = "TRAILING"
                 reason = (f"[트레일링 익절] +25% 후 종가({format_price(close_px, market)})가 "
@@ -2382,7 +2695,7 @@ def evaluate_holdings_backtest(holdings, scanned_map, fetch_start, end_date, cfg
             elif info.get("week_date", "") >= entry_date and len(since) and info["sell_close"] < info["sell_psar"]:
                 sell_type = "PSAR"
                 reason = f"[주봉 PSAR 이탈] 주간 종가 {format_price(info['sell_close'], market)} → 다음 시가 매도"
-        elif not sell_type and len(since):
+        elif not sell_type and not cfg.get("etf_rotation_only") and len(since):
             if armed and info["close"] < info["prev_low"]:
                 sell_type = "TRAILING"
                 reason = (f"[익절] 최고 {peak / entry - 1:+.1%} 후 종가가 직전 {cfg['trailing_low_bars']}일 "
@@ -2414,7 +2727,8 @@ def select_backtest_buys(scanned_map, bull_status, holdings, sells, top_n, now):
     krx_running = now.weekday() < 5 and 900 <= now.hour * 100 + now.minute < 1540
     for acc in buys:
         held = {h["code"] for h in holdings if h["account"] == acc}
-        slots = max(0, top_n - len(held) + sum(s["account"] == acc for s in sells))
+        partial = ("STOP_50", "TIME_STOP_50")  # 절반 매도는 빈 자리가 생기지 않음
+        slots = max(0, top_n - len(held) + sum(s["account"] == acc and s["sell_type"] not in partial for s in sells))
         found = [r for r in scanned_map.values()
                  if r["account"] == acc and r["is_buy"] and r["code"] not in held
                  and r["day_date"] == latest[r["market"]] and bull_status.get(r["market"], False)]
@@ -2444,12 +2758,14 @@ def dispatch_backtest_alerts(result: dict, allow_duplicate: bool = False) -> tup
             lines.append(text)
 
     for x in result["sell_alerts"]:
-        if x["sell_type"] == "STOP":
+        if x["sell_type"] in ("STOP", "EMERGENCY_12"):
             market_today = (get_kst_now().astimezone(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
                             if x["market"].startswith("US") else today)
             if x["market"] != "CRYPTO" and x["live_date"] != market_today:
                 continue
-            key = f"STOP|{x['account']}|{x['code']}|{today}"
+            key = f"{x['sell_type']}|{x['account']}|{x['code']}|{today}"
+        elif x["sell_type"] in ("STOP_50", "TIME_STOP_50"):
+            key = f"{x['sell_type']}|{x['account']}|{x['code']}|{x['entry_date']}"  # 포지션당 1회
         else:
             when = x["week_date"] if WEEKLY_PSAR_MODE else x["day_date"]
             key = f"{x['sell_type']}|{x['account']}|{x['code']}|{when}"
@@ -2470,7 +2786,8 @@ def dispatch_backtest_alerts(result: dict, allow_duplicate: bool = False) -> tup
     for acc, items in result["buy_recs"].items():
         for r in items:
             pre = r.get("preview", False)
-            b_key = f"{'PRE' if pre else 'BUY'}|{acc}|{r['code']}|{r['day_date']}"
+            rot = result.get("cycle_mode") == "ETF_ROTATION_2TRACK"
+            b_key = f"{'ROT' if rot else ''}{'PRE' if pre else 'BUY'}|{acc}|{r['code']}|{r['day_date']}"
             if not allow_duplicate and b_key in log:
                 continue
             ai_card, is_pass = analyze_with_gemini_fast_filter(r)
@@ -2482,10 +2799,15 @@ def dispatch_backtest_alerts(result: dict, allow_duplicate: bool = False) -> tup
             how = (f"오늘 종가 또는 다음 시가 매수 (현재 {format_price(r['close'], r['market'])})" if pre
                    else "다음 미국 개장 시가 매수" if acc == "미국계좌"
                    else "다음 시가 매수 (코인은 지금)")
+            size_guide = (
+                f"1차 선발대: 슬롯(1/{result['top_n']})의 30% (수익·지지 시 2차 40% → 3차 30%) | "
+                "종가 -8% 절반 / -12%·주봉PSAR 전량"
+                if rot else f"투자금: 계좌총액의 1/{result['top_n']} | 손절가: 체결가의 92%"
+            )
             add(b_key,
                 f"{head} [{acc}] {r['name']} ({r['code']}) · {r['day_date']}\n"
                 f"  {how}, {format_price(r['max_limit_price'], r['market'])} 초과 시 포기\n"
-                f"  투자금: 계좌총액의 1/{result['top_n']} | 손절가: 체결가의 92%\n  {r['buy_reason']}")
+                f"  {size_guide}\n  {r['buy_reason']}")
             footer = format_analysis_footer(r)
             if ai_card:
                 footer += f"\n{ai_card}"
@@ -2518,7 +2840,7 @@ def dispatch_backtest_alerts(result: dict, allow_duplicate: bool = False) -> tup
         analysis_footers.append(footer)
 
     # 14:50에 알린 후보가 종가 기준으로 조건을 벗어난 경우
-    for key in list(log):
+    for key in (list(log) if result.get("cycle_mode") != "ETF_ROTATION_2TRACK" else []):
         parts = key.split("|")
         if parts[0] == "PRE" and parts[-1] == today and result["close_confirmed"].get(parts[2]) is False:
             add(f"GONE|{parts[2]}|{today}",
@@ -2606,9 +2928,12 @@ def execute_full_scan(
     elif crypto_only:
         universe_df = load_upbit_account_cryptos()
         target_holdings = [h for h in holdings if h.get("account") == "업비트계좌"]
+    elif cfg.get("etf_rotation_only"):
+        universe_df = load_managed_etf_universe()
+        target_holdings = [h for h in holdings if h.get("market") == "ETF" or h.get("account") == "연금계좌"]
     else:
         df_stocks = load_general_account_stocks(MIN_MARCAP_STOCK)
-        df_etfs = load_pension_account_etfs(0 if bt_active(cfg) else MIN_MARCAP_ETF)
+        df_etfs = load_managed_etf_universe()  # 모든 주기에서 CSV 등록 ETF만 스캔
         df_cryptos = load_upbit_account_cryptos()
         frames = [df_stocks, df_etfs, df_cryptos]
         if bt_active(cfg):
@@ -2642,6 +2967,61 @@ def execute_full_scan(
     if bt_active(cfg) and use_bull_filter and any(r.get("preview") for r in buy_map.values()):
         live_status = fetch_market_bull_status(query_end_str, cfg, live=True)
         bull_status.update({k: live_status[k] for k in ("KOSPI", "KOSDAQ", "ETF")})
+
+    # ETF 투트랙: 유니버스 내 상대강도 순위·테마 동시성으로 최종 판정
+    if cfg.get("etf_rotation_only"):
+        etfs = [r for r in buy_map.values() if r["market"] == "ETF"]
+        if etfs:
+            rot_theme_map, _ = get_managed_etf_maps()
+            rank60 = pd.Series({r["code"]: r.get("rot_ret60", np.nan) for r in etfs}, dtype=float).rank(pct=True)
+            rank120 = pd.Series({r["code"]: r.get("rot_ret120", np.nan) for r in etfs}, dtype=float).rank(pct=True)
+
+            theme_hot_count: dict[str, int] = {}
+            for r in etfs:
+                theme = rot_theme_map.get(r["code"], "")
+                p60 = float(rank60.get(r["code"], np.nan))
+                if theme and ((pd.notna(p60) and p60 >= ROT_RS_SHORT_PCT)
+                              or float(r.get("rot_meta", {}).get("tv_ratio", 0.0)) >= ROT_TRACK_A_VOL_MULT):
+                    theme_hot_count[theme] = theme_hot_count.get(theme, 0) + 1
+
+            for r in etfs:
+                code = r["code"]
+                m = r.get("rot_meta", {})
+                p60, p120 = float(rank60.get(code, np.nan)), float(rank120.get(code, np.nan))
+                r["rot_rs120_pct"] = p120
+                if code in scanned_map:
+                    scanned_map[code]["rot_rs120_pct"] = p120
+
+                cond_rs = bool(pd.notna(p60) and pd.notna(p120) and p60 >= ROT_RS_SHORT_PCT
+                               and ROT_RS_LONG_MIN_PCT <= p120 <= ROT_RS_LONG_MAX_PCT)
+                cond_base, cond_vol_b = bool(m.get("cond_base", False)), bool(m.get("cond_vol_b", False))
+                track_a_ok, track_b_pre = bool(m.get("track_a_ok", False)), bool(m.get("track_b_pre", False))
+
+                if rot_theme_map:
+                    c_cnt = theme_hot_count.get(rot_theme_map.get(code, ""), 0)
+                    b_score = int(cond_base) + int(cond_rs) + int(c_cnt >= ROT_MIN_CLUSTER_COUNT) + int(cond_vol_b)
+                    track_b_ok = bool(track_b_pre and b_score >= ROT_TRACK_B_MIN_SCORE)
+                    score_txt = f"초입 {b_score}/4(테마{c_cnt}종)"
+                else:
+                    b_score = int(cond_base) + int(cond_rs) + int(cond_vol_b)
+                    track_b_ok = bool(track_b_pre and b_score >= 3)
+                    score_txt = f"초입 {b_score}/3(테마미설정)"
+
+                if track_b_ok or track_a_ok:
+                    tag = ("[트랙B-강세초입+A전환]" if (track_b_ok and track_a_ok)
+                           else ("[트랙B-강세초입]" if track_b_ok else "[트랙A-저점매집]"))
+                    rsi_txt = f"{m['w_rsi']:.1f}" if pd.notna(m.get("w_rsi")) else "-"
+                    rs_txt = f"상위 {max(0.1, (1 - p60) * 100):.1f}%" if pd.notna(p60) else "-"
+                    r["is_buy"] = True
+                    r["score"] = (b_score + 10) if track_b_ok else 1
+                    r["buy_reason"] = (
+                        f"{tag} {score_txt} | 252일 고가대비 {m.get('drawdown_252', 0):+.1f}% | "
+                        f"이격(20/120일) {m.get('disp_20', 0):+.1f}%/{m.get('disp_120', 0):+.1f}% | "
+                        f"60일RS {rs_txt} | 거래대금 {m.get('tv_ratio', 0):.2f}배 | 주간RSI {rsi_txt}"
+                    )
+                else:
+                    r["is_buy"] = False
+                    r["score"] = 0
 
     # 상대강도: 대상 주식 전체의 120일 수익률 순위 (상위 10%만 매수 인정)
     if USE_STOCK_LEADER_FILTER and cfg.get("leader_filter"):
@@ -2945,7 +3325,7 @@ def run_streamlit_app():
                 "(주식·ETF는 14:50, ETF 15:19·주식 15:25까지). 매도는 종가 기준 -8% 손절, +25% 후 20일선 이탈 익절, 확정 주봉 PSAR 이탈입니다. "
                 "보유종목의 매수일·평단가를 정확히 입력하고, 판 종목은 삭제하세요.")
 
-    tab_scan, tab_holdings = st.tabs(["🔍 종목 검색", "💼 보유종목 등록 (스캔 & 확인)"])
+    tab_scan, tab_holdings, tab_etf = st.tabs(["🔍 종목 검색", "💼 보유종목 등록 (스캔 & 확인)", "📋 ETF 목록 관리"])
 
     # --------------------------------------------------------------------------
     # [탭 1] 수동 종목 검색 (자동 검색·알림은 GitHub Actions가 담당)
@@ -2973,6 +3353,8 @@ def run_streamlit_app():
             st.caption(f"📋 **적용 규칙:** {active_cfg['desc']} · 시장 {active_cfg['index_ma_bars']}{active_cfg['bar_unit']}선 · -8% 손절")
         elif active_cfg.get("elliott_only"):
             st.caption(f"📋 **적용 규칙:** {active_cfg['desc']} · 시장 20일선 · -8% 손절")
+        elif active_cfg.get("etf_rotation_only"):
+            st.caption(f"📋 **적용 규칙:** {active_cfg['desc']} · 금요일 14:50~15:19 확정 · 수동 점검: 계좌 MDD(-5/-10/-15%) & 동일 실물 섹터 30% 상한")
         elif WEEKLY_PSAR_MODE and bt_active(active_cfg):
             st.caption(f"📋 **적용 규칙:** 주봉 PSAR 상향 전환 · 거래대금 · 시장 20일선 · 가짜상승 점검 {FAKE_FILTER_MIN}/4 이상 · -8% 손절")
         else:
@@ -3059,7 +3441,7 @@ def run_streamlit_app():
             if result:
                 bull = result["bull_status"]
                 tg_badge = f"📨 {result.get('tg_info', '')}"
-                idx_ma_lbl = f"{result.get('index_ma_bars', 20)}{result.get('bar_unit', '일')}선"
+                idx_ma_lbl = "20주선" if result.get("cycle_mode") == "ETF_ROTATION_2TRACK" else f"{result.get('index_ma_bars', 20)}{result.get('bar_unit', '일')}선"
                 cov_pct = result.get("scan_coverage_pct", 100.0)
 
                 if result.get("crypto_only"):
@@ -3116,7 +3498,7 @@ def run_streamlit_app():
                 st.subheader(f"🟢 2순위: 계좌별 확정 신규 매수 추천 (1종목당 계좌자산의 {slot_pct_disp}%)")
                 account_meta = [
                     ("일반계좌", "KOSPI · KOSDAQ 시총 3,000억↑ (종가 확정 구간: 평일 14:50~15:25)"),
-                    ("연금계좌", "국내 상장 ETF 순자산 1,000억↑ (LP 호가 안정 구간: 평일 14:50~15:19)"),
+                    ("연금계좌", f"{ETF_UNIVERSE_FILE} 등록·활성화 ETF 전용 (LP 호가 안정 구간: 평일 14:50~15:19)"),
                     ("미국계좌", "S&P500 · 나스닥100 (미국 장 마감 확정 후, 다음 개장 시가 · 단가는 달러)"),
                     ("업비트계좌", "업비트 KRW 마켓 주요 코인 (일봉 마감 확정 구간: 매일 08:30~08:58)"),
                 ]
@@ -3434,6 +3816,62 @@ def run_streamlit_app():
                                 st.error("올바른 JSON 파일이 아닙니다.")
 
         holdings_manager_fragment()
+
+    with tab_etf:
+        st.subheader(f"📋 검색 대상 ETF 목록 관리 (`{ETF_UNIVERSE_FILE}`)")
+        st.caption("여기에 등록되고 enabled=`Y` 인 ETF만 모든 매매주기에서 스캔합니다. 종목명 칸을 비우면 네이버 목록에서 자동 보충됩니다.")
+        ver = st.session_state.setdefault("etf_ver", 0)  # 저장·업로드 후 편집기·업로더 초기화용
+        raw_etf_df = load_etf_universe_raw_df()
+        active_cnt = int((raw_etf_df["enabled"] == "Y").sum())
+        st.info(f"현재 등록: 총 **{len(raw_etf_df)}종** · 스캔 활성(`Y`): **{active_cnt}종**")
+        if raw_etf_df.empty:
+            st.warning(f"`{ETF_UNIVERSE_FILE}` 파일이 없거나 비어 있습니다. 아래 표에 행을 추가하거나 CSV를 업로드하세요.")
+
+        edited_etf_df = st.data_editor(
+            raw_etf_df,
+            num_rows="dynamic",
+            use_container_width=True,
+            key=f"etf_universe_editor_{ver}",
+            column_config={
+                "code": st.column_config.TextColumn("종목코드(6자리)", required=True),
+                "name": st.column_config.TextColumn("종목명(선택)"),
+                "region": st.column_config.SelectboxColumn("지역", options=["국내", "미국", "글로벌", "현물", "기타"], default="국내"),
+                "theme": st.column_config.TextColumn("테마(동시성 그룹)"),
+                "role": st.column_config.SelectboxColumn("역할", options=["theme", "core", "defense"], default="theme"),
+                "enabled": st.column_config.SelectboxColumn("활성", options=["Y", "N"], default="Y"),
+                "note": st.column_config.TextColumn("메모"),
+            },
+        )
+        c_e1, c_e2 = st.columns(2)
+        with c_e1:
+            if st.button("💾 ETF 목록 저장", type="primary", use_container_width=True):
+                save_etf_universe_raw_df(edited_etf_df)
+                st.session_state["etf_ver"] = ver + 1
+                st.rerun()
+        with c_e2:
+            st.download_button(
+                "⬇️ etf_universe.csv 다운로드",
+                data=raw_etf_df.to_csv(index=False).encode("utf-8-sig"),
+                file_name=ETF_UNIVERSE_FILE,
+                mime="text/csv",
+                use_container_width=True,
+            )
+        up_csv = st.file_uploader("⬆️ CSV 파일 업로드 교체", type=["csv"], key=f"etf_upload_{ver}")
+        if up_csv is not None:
+            try:
+                try:
+                    new_df = pd.read_csv(up_csv, dtype=str, encoding="utf-8-sig")
+                except UnicodeDecodeError:
+                    up_csv.seek(0)
+                    new_df = pd.read_csv(up_csv, dtype=str, encoding="cp949")
+                if "code" not in new_df.columns or not normalize_etf_rows(new_df.to_dict("records")):
+                    st.error("`code` 열과 유효한 종목코드가 있어야 합니다. 기존 목록은 유지됩니다.")
+                else:
+                    save_etf_universe_raw_df(new_df)
+                    st.session_state["etf_ver"] = ver + 1
+                    st.rerun()
+            except Exception as exc:
+                st.error(f"CSV 읽기 실패: {exc}")
 
 
 # ==============================================================================

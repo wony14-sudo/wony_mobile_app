@@ -1,0 +1,54 @@
+code,name,region,theme,role,enabled,note
+446770,ACE 글로벌반도체TOP4 Plus,글로벌,반도체,theme,Y,
+442580,PLUS 글로벌HBM반도체,글로벌,반도체,theme,Y,
+390390,KODEX 미국반도체,미국,반도체,theme,Y,
+381180,TIGER 미국필라델피아반도체나스닥,미국,반도체,theme,Y,
+471990,KODEX AI반도체핵심장비,국내,반도체,theme,Y,
+475300,SOL 반도체전공정,국내,반도체,theme,Y,
+455850,SOL AI반도체소부장,국내,반도체,theme,Y,
+0167A0,SOL AI반도체TOP2플러스,국내,반도체,theme,Y,영문혼합코드
+396500,TIGER 반도체TOP10,국내,반도체,theme,Y,
+471760,TIGER AI반도체핵심공정,국내,반도체,theme,Y,
+465580,ACE 미국빅테크TOP7 Plus,미국,AI빅테크,theme,Y,
+0279G0,ACE 미국AI TOP6 Plus,미국,AI빅테크,theme,Y,영문혼합코드
+381170,TIGER 미국테크TOP10 INDXX,미국,AI빅테크,theme,Y,
+466950,TIGER 글로벌AI액티브,글로벌,AI빅테크,theme,Y,
+456600,TIME 글로벌AI인공지능액티브,글로벌,AI빅테크,theme,Y,
+157490,TIGER 소프트웨어,국내,AI빅테크,theme,Y,
+0023A0,SOL 미국양자컴퓨팅TOP10,미국,양자컴퓨팅,theme,Y,영문혼합코드·단독테마(3/3)
+0173Y0,KODEX 미국AI광통신네트워크,미국,데이터센터네트워크,theme,Y,영문혼합코드
+367760,RISE 네트워크인프라,국내,데이터센터네트워크,theme,Y,
+0286E0,RISE 코리아AI데이터센터TOP10,국내,데이터센터네트워크,theme,Y,영문혼합코드
+487230,KODEX 미국AI전력핵심인프라,미국,전력인프라,theme,Y,
+487240,KODEX AI전력핵심설비,국내,전력인프라,theme,Y,
+0101N0,RISE AI전력인프라,국내,전력인프라,theme,Y,영문혼합코드
+0117V0,TIGER 코리아AI전력기기TOP3플러스,국내,전력인프라,theme,Y,영문혼합코드
+433500,ACE 원자력TOP10,국내,원자력SMR,theme,Y,
+434730,HANARO 원자력iSelect,국내,원자력SMR,theme,Y,
+0098F0,KODEX 원자력SMR,국내,원자력SMR,theme,Y,영문혼합코드
+385510,KODEX 신재생에너지액티브,국내,신재생에너지,theme,Y,
+457990,PLUS 태양광&ESS,국내,신재생에너지,theme,Y,
+377990,TIGER Fn신재생에너지,국내,신재생에너지,theme,Y,
+445290,KODEX 로봇액티브,국내,로봇피지컬AI,theme,Y,
+0190C0,RISE 현대차고정피지컬AI,국내,로봇피지컬AI,theme,Y,영문혼합코드·명칭대조필요
+469070,RISE AI&로봇,국내,로봇피지컬AI,theme,Y,
+0148J0,TIGER 코리아휴머노이드로봇산업,국내,로봇피지컬AI,theme,Y,영문혼합코드
+461950,KODEX 2차전지핵심소재10,국내,2차전지,theme,Y,
+0209D0,KODEX 전고체배터리ESS TOP2플러스,국내,2차전지,theme,Y,영문혼합코드
+455860,SOL 2차전지소부장Fn,국내,2차전지,theme,Y,
+305540,TIGER 2차전지테마,국내,2차전지,theme,Y,
+364980,TIGER 2차전지TOP10,국내,2차전지,theme,Y,
+0083S0,1Q 미국메디컬AI,미국,바이오,theme,Y,영문혼합코드
+203780,TIGER 미국나스닥바이오,미국,바이오,theme,Y,
+244580,KODEX 바이오,국내,바이오,theme,Y,
+364970,TIGER 바이오TOP10,국내,바이오,theme,Y,
+463050,TIME K바이오액티브,국내,바이오,theme,Y,
+069500,KODEX 200,국내,,core,Y,대표지수코어
+229200,KODEX 코스닥150,국내,,core,Y,대표지수코어
+292150,TIGER 코리아TOP10,국내,,core,Y,대표지수코어
+133690,TIGER 미국나스닥100,미국,,core,Y,대표지수코어
+360750,TIGER 미국S&P500,미국,,core,Y,대표지수코어
+0008T0,SOL 화장품TOP3플러스,국내,화장품,theme,Y,영문혼합코드
+228790,TIGER 화장품,국내,화장품,theme,Y,
+157500,TIGER 증권,국내,금융증권,theme,Y,단독테마(3/3)
+411060,ACE KRX금현물,현물,,defense,Y,회피·방어자산
