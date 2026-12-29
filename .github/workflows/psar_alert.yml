@@ -12,7 +12,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -26,15 +26,35 @@ jobs:
           python-version: "3.11"
       - run: pip install finance-datareader streamlit pandas numpy requests beautifulsoup4 lxml pillow
       - run: |
+          rc=0
+          run() { python app.py --cli --report "$@" || rc=1; }   # 하나가 실패해도 나머지는 계속
           case "$SCHEDULE" in
             "10 5 * * 1-5")
               wait=$(( $(TZ=Asia/Seoul date -d "14:50" +%s) - $(date +%s) ))
               if [ "$wait" -gt 0 ]; then sleep "$wait"; fi
-              python app.py --cli --report ;;
-            "50 6 * * 1-5"|"5 0 * * *"|"")
-              python app.py --cli --report ;;
+              if [ "$(TZ=Asia/Seoul date +%u)" -eq 5 ]; then
+                run --cycle ETF_ROTATION_2TRACK --top-n 5 --no-watch
+              fi
+              run ;;
+            "50 6 * * 1-5"|"")
+              run --cycle 1D_SWING
+              run --cycle ELLIOTT_123 --no-watch
+              run --cycle BOX_BREAKOUT_HOLD --no-watch
+              run --cycle 2D --confirmed --bar-close-only --no-watch
+              run --cycle W-FRI --confirmed --bar-close-only --no-watch ;;
             "30 21 * * 1-5")
-              python app.py --cli --us --report ;;
+              run --us --cycle 1D_SWING
+              run --us --cycle ELLIOTT_123 --no-watch
+              run --us --cycle BOX_BREAKOUT_HOLD --no-watch
+              run --us --cycle 2D --confirmed --bar-close-only --no-watch
+              run --us --cycle W-FRI --confirmed --bar-close-only --no-watch ;;
+            "5 0 * * *")
+              run --crypto --cycle 1D_SWING
+              run --crypto --cycle ELLIOTT_123 --no-watch
+              run --crypto --cycle BOX_BREAKOUT_HOLD --no-watch
+              run --crypto --cycle 2D --confirmed --bar-close-only --no-watch
+              run --crypto --cycle W-FRI --confirmed --bar-close-only --no-watch ;;
             *)
               python app.py --cli --holdings ;;
           esac
+          exit $rc
