@@ -419,6 +419,31 @@ def resample_bars(daily_df: pd.DataFrame, rule: str, agg: dict) -> pd.DataFrame:
     return bars.set_index("_date").dropna()
 
 
+def _bt_buy_prefix(cycle_mode: str) -> str:
+    return {"1D_SWING": "", "ETF_ROTATION_2TRACK": "ROT", "ELLIOTT_123": "ELL",
+            "BOX_BREAKOUT_HOLD": "BOX"}.get(cycle_mode, f"{cycle_mode}_")
+
+
+def _bt_buy_key(cycle_mode, pre, acc, code, day_date) -> str:
+    return f"{_bt_buy_prefix(cycle_mode)}{'PRE' if pre else 'BUY'}|{acc}|{code}|{day_date}"
+
+
+def is_cycle_bar_close_day(cycle_mode, now_kst, us_only=False, crypto_only=False, confirmed=False) -> bool:
+    """2D는 2일봉 마감일(주식·ETF는 금요일 포함), W-FRI·투트랙은 금요일 봉 마감일"""
+    if cycle_mode not in ("2D", "W-FRI", "ETF_ROTATION_2TRACK"):
+        return True
+    if us_only:
+        day = now_kst.astimezone(ZoneInfo("America/New_York")).date()
+    elif crypto_only and confirmed:
+        day = (now_kst - timedelta(hours=9, days=1)).date()
+    else:
+        day = now_kst.date()
+    if cycle_mode != "2D":
+        return day.weekday() == 4
+    closes = (pd.Timestamp(day) - BAR_ANCHOR).days % 2 == 1
+    return closes or (not crypto_only and day.weekday() == 4)
+
+
 def calculate_psar(df: pd.DataFrame, af_start=0.03, af_step=0.03, af_max=0.25) -> pd.Series:
     """Wilder Parabolic SAR (PSAR) 계산"""
     high = df["High"].values
@@ -1189,7 +1214,8 @@ def load_us_account_stocks() -> pd.DataFrame:
                         columns=["Code", "Name", "Market", "Account"])
 
 
-def fetch_market_bull_status(end_date: str, cfg: dict, crypto_only: bool = False, live: bool = False) -> dict:
+def fetch_market_bull_status(end_date: str, cfg: dict, crypto_only: bool = False, live: bool = False,
+                             confirmed_close: bool = False) -> dict:
     """선택된 매매주기(cfg) 기준 시장별 지수 이평선 마켓 타이밍 필터 점검"""
     if not USE_MARKET_FILTER:
         return {"KOSPI": True, "KOSDAQ": True, "ETF": True, "CRYPTO": True, "US_SP": True, "US_NQ": True}
@@ -1217,7 +1243,7 @@ def fetch_market_bull_status(end_date: str, cfg: dict, crypto_only: bool = False
                 try:
                     daily = fdr.DataReader(sym, fetch_start, end_date)
                     if daily is not None and not daily.empty:
-                        status[mkt] = _check_bull(completed_bars(daily, "KOSPI", get_kst_now()) if bt_active(cfg) and not live else daily)
+                        status[mkt] = _check_bull(completed_bars(daily, "KOSPI", get_kst_now()) if (bt_active(cfg) or confirmed_close) and not live else daily)
                         break
                 except Exception:
                     continue
@@ -1258,7 +1284,7 @@ def fetch_market_bull_status(end_date: str, cfg: dict, crypto_only: bool = False
 
     btc_daily = fetch_upbit_daily("KRW-BTC", fetch_start, end_date)
     status["CRYPTO"] = _check_bull(completed_bars(btc_daily, "CRYPTO", get_kst_now())
-                                   if bt_active(cfg) and not btc_daily.empty else btc_daily)
+                                   if (bt_active(cfg) or confirmed_close) and not btc_daily.empty else btc_daily)
 
     return status
 
@@ -1767,6 +1793,7 @@ def evaluate_composite_screener(daily_df: pd.DataFrame, market: str, cfg: dict) 
 def _worker_scan_ticker(task: tuple):
     code, name, market, account, fetch_start, end_date, cfg = task[:7]
     marcap = task[7] if len(task) > 7 else 0.0
+    confirmed_close = task[8] if len(task) > 8 else False
     for attempt in range(2):
         try:
             if market == "CRYPTO":
@@ -1780,7 +1807,7 @@ def _worker_scan_ticker(task: tuple):
                     continue
                 return None
 
-            bars = completed_bars(daily, market, get_kst_now()) if bt_active(cfg) else daily
+            bars = completed_bars(daily, market, get_kst_now()) if (bt_active(cfg) or confirmed_close) else daily
             res = evaluate_composite_screener(bars, market, cfg)
             if res is None:
                 return None
@@ -2462,6 +2489,7 @@ def evaluate_holdings_sell_signals(
     end_date: str,
     cfg: dict,
     intraday_hard_stop: bool = INTRADAY_HARD_STOP,
+    confirmed_close: bool = False,
 ):
     """등록된 보유 종목의 진입 평단가와 손절가 기준 매도(청산) 신호 판정 (1차 -8% / 2차 -12% 긴급 경보 포함)"""
     sell_alerts = []
@@ -2481,7 +2509,7 @@ def evaluate_holdings_sell_signals(
 
         info = scanned_map.get(code)
         if info is None:
-            info = _worker_scan_ticker((code, h["name"], market, account, fetch_start, end_date, cfg))
+            info = _worker_scan_ticker((code, h["name"], market, account, fetch_start, end_date, cfg, 0.0, confirmed_close))
 
         if info is None or entry_price <= 0:
             continue
@@ -2747,7 +2775,11 @@ def select_backtest_buys(scanned_map, bull_status, holdings, sells, top_n, now):
 
 def dispatch_backtest_alerts(result: dict, allow_duplicate: bool = False) -> tuple[bool, str]:
     today = result["today_str"]
-    log = load_json_file(SENT_LOG_FILE, {}).get("bt", {})
+    full_log = load_json_file(SENT_LOG_FILE, {})
+    full_log = full_log if isinstance(full_log, dict) else {}
+    log = full_log.get("bt", {})
+    cycle_mode = result.get("cycle_mode", DEFAULT_CYCLE_MODE)
+    cycle_label = result.get("cycle_label", cycle_mode)
     oldest = (get_kst_now() - timedelta(days=30)).strftime("%Y-%m-%d")
     log = {k: v for k, v in log.items() if v >= oldest}
     lines, keys = [], []
@@ -2787,7 +2819,7 @@ def dispatch_backtest_alerts(result: dict, allow_duplicate: bool = False) -> tup
         for r in items:
             pre = r.get("preview", False)
             rot = result.get("cycle_mode") == "ETF_ROTATION_2TRACK"
-            b_key = f"{'ROT' if rot else ''}{'PRE' if pre else 'BUY'}|{acc}|{r['code']}|{r['day_date']}"
+            b_key = _bt_buy_key(cycle_mode, pre, acc, r["code"], r["day_date"])
             if not allow_duplicate and b_key in log:
                 continue
             ai_card, is_pass = analyze_with_gemini_fast_filter(r)
@@ -2842,19 +2874,19 @@ def dispatch_backtest_alerts(result: dict, allow_duplicate: bool = False) -> tup
     # 14:50에 알린 후보가 종가 기준으로 조건을 벗어난 경우
     for key in (list(log) if result.get("cycle_mode") != "ETF_ROTATION_2TRACK" else []):
         parts = key.split("|")
-        if parts[0] == "PRE" and parts[-1] == today and result["close_confirmed"].get(parts[2]) is False:
-            add(f"GONE|{parts[2]}|{today}",
-                f"⚪ 신호 소멸 [{parts[1]}] {parts[2]}: 종가 기준 조건 미충족 (백테스트라면 매수하지 않음)")
+        if parts[0] == f"{_bt_buy_prefix(cycle_mode)}PRE" and parts[-1] == today and result["close_confirmed"].get(parts[2]) is False:
+            add(f"GONE|{parts[2]}|{today}" if cycle_mode == "1D_SWING" else f"GONE|{cycle_mode}|{parts[2]}|{today}",
+                f"⚪ 신호 소멸 [{cycle_label} · {parts[1]}] {parts[2]}: 종가 기준 조건 미충족 (백테스트라면 매수하지 않음)")
 
     if skipped_pass_keys:
         log.update({k: today for k in skipped_pass_keys})
-        save_json_file(SENT_LOG_FILE, {"bt": log})
+        save_json_file(SENT_LOG_FILE, {**full_log, "bt": log})
 
     if not lines:
         if skipped_pass_keys:
             return False, f"AI [패스] 판정으로 {len(skipped_pass_keys)}건 알림 생략됨"
         return False, "새로 보낼 신호가 없습니다."
-    full_msg = f"🚨 PSAR 알림 ({result['timestamp']} KST)\n\n" + "\n\n".join(lines)
+    full_msg = f"🚨 PSAR 알림 | {cycle_label} ({result['timestamp']} KST)\n\n" + "\n\n".join(lines)
     if analysis_footers:
         full_msg += "\n\n" + "\n".join(analysis_footers)
     ok, msg = send_telegram_text(full_msg)
@@ -2865,7 +2897,7 @@ def dispatch_backtest_alerts(result: dict, allow_duplicate: bool = False) -> tup
     for acc, items in result["buy_recs"].items():
         for r in items:
             if r["market"] not in ("ETF", "CRYPTO") and not r["market"].startswith("US") and r["code"] not in btn_sent_codes:
-                b_key = f"{'PRE' if r.get('preview', False) else 'BUY'}|{acc}|{r['code']}|{r['day_date']}"
+                b_key = _bt_buy_key(cycle_mode, r.get("preview", False), acc, r["code"], r["day_date"])
                 if b_key in keys:
                     send_telegram_with_dart_button(
                         f"👇 [{r['name']} ({r['code']})] 원할 때 아래 버튼을 누르면 DART 5단계 심층 리포트를 생성해 리포트방으로 보냅니다.",
@@ -2886,7 +2918,7 @@ def dispatch_backtest_alerts(result: dict, allow_duplicate: bool = False) -> tup
                 )
                 btn_sent_codes.add(r["code"])
     log.update({k: today for k in keys})
-    save_json_file(SENT_LOG_FILE, {"bt": log})
+    save_json_file(SENT_LOG_FILE, {**full_log, "bt": log})
     return True, f"{len(keys)}건 텔레그램 발송 완료"
 
 
@@ -2906,6 +2938,8 @@ def execute_full_scan(
     holdings_only: bool = False,
     us_only: bool = False,
     use_elliott_filter: bool = ENABLE_ELLIOTT_FILTER,
+    confirmed_close: bool = False,
+    enable_watch: bool = True,
 ) -> dict:
     t0 = time.perf_counter()
     cfg = CYCLE_PRESETS.get(cycle_mode, CYCLE_PRESETS[DEFAULT_CYCLE_MODE])
@@ -2915,14 +2949,14 @@ def execute_full_scan(
     query_end_str = (now_dt + timedelta(days=1)).strftime("%Y-%m-%d")
     fetch_start_str = (now_dt - timedelta(days=WARMUP_DAYS)).strftime("%Y-%m-%d")
 
-    bull_status = fetch_market_bull_status(query_end_str, cfg, crypto_only=crypto_only)
+    bull_status = fetch_market_bull_status(query_end_str, cfg, crypto_only=crypto_only, confirmed_close=confirmed_close)
     if not use_bull_filter:
         bull_status = {"KOSPI": True, "KOSDAQ": True, "ETF": True, "CRYPTO": True, "US_SP": True, "US_NQ": True}
 
-    if holdings_only and bt_active(cfg):
+    if holdings_only:
         universe_df = pd.DataFrame(columns=["Code", "Name", "Market", "Account"])
         target_holdings = holdings
-    elif us_only and bt_active(cfg):
+    elif us_only:
         universe_df = load_us_account_stocks()
         target_holdings = [h for h in holdings if h.get("account") == "미국계좌"]
     elif crypto_only:
@@ -2946,6 +2980,7 @@ def execute_full_scan(
             row.Code, row.Name, row.Market, row.Account,
             fetch_start_str, query_end_str, cfg,
             getattr(row, "Marcap", 0.0),
+            confirmed_close,
         )
         for row in universe_df.itertuples(index=False)
     ]
@@ -3050,10 +3085,15 @@ def execute_full_scan(
         if not bull_status.get(res["market"], False):
             continue
 
-        in_confirm_win = is_buy_confirm_window(now_dt, res["market"], cycle_mode)
+        in_confirm_win = confirmed_close or is_buy_confirm_window(now_dt, res["market"], cycle_mode)
         res["is_confirmed_window"] = in_confirm_win
 
-        stale = res["market"] != "CRYPTO" and res["day_date"] != today_str
+        if res["market"].startswith("US"):
+            stale = res["day_date"] != now_dt.astimezone(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+        elif res["market"] == "CRYPTO":
+            stale = confirmed_close and res["day_date"] != (now_dt - timedelta(hours=9, days=1)).strftime("%Y-%m-%d")
+        else:
+            stale = res["day_date"] != today_str
         if stale:
             res["is_confirmed_window"] = False
 
@@ -3082,6 +3122,7 @@ def execute_full_scan(
             query_end_str,
             cfg,
             intraday_hard_stop=intraday_hard_stop,
+            confirmed_close=confirmed_close,
         )
 
     # 최고가 갱신분을 '전체' 보유목록으로 저장 (빈 목록으로는 덮어쓰지 않음)
@@ -3089,7 +3130,7 @@ def execute_full_scan(
         save_json_file(HOLDINGS_FILE, holdings)
 
     watch = {}
-    if bt_active(cfg) and WATCH_PICK_ENABLED:
+    if bt_active(cfg) and WATCH_PICK_ENABLED and enable_watch:
         watch = select_watch_picks(buy_map, bull_status, holdings, buy_recs, now_dt)
 
     return {
@@ -3150,7 +3191,9 @@ def dispatch_telegram_if_signals(result: dict, allow_duplicate: bool = False) ->
                 new_buys[acc].append((key, r))
 
     for s in result["sell_alerts"]:
-        if s["market"] != "CRYPTO" and s["day_date"] != today_str:
+        market_today = (get_kst_now().astimezone(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+                        if s["market"].startswith("US") else today_str)
+        if s["market"] != "CRYPTO" and s["day_date"] != market_today:
             continue  # 휴장일·데이터 미갱신: 과거 시세로는 알림을 보내지 않음
         key = f"SELL|{cycle_mode}|{s['account']}|{s['code']}|{s['sell_type']}"
         if allow_duplicate or (key not in today_sent_keys):
@@ -3224,7 +3267,9 @@ def dispatch_telegram_if_signals(result: dict, allow_duplicate: bool = False) ->
     if skipped_pass_keys:
         for key in skipped_pass_keys:
             today_sent_keys.add(key)
-        sent_log = {today_str: sorted(list(today_sent_keys))}
+        keep_since = (get_kst_now() - timedelta(days=14)).strftime("%Y-%m-%d")
+        sent_log = {k: v for k, v in sent_log.items() if k == "bt" or k >= keep_since}
+        sent_log[today_str] = sorted(list(today_sent_keys))
         save_json_file(SENT_LOG_FILE, sent_log)
 
     if not new_sells and sum(len(v) for v in kept_buys.values()) == 0:
@@ -3252,7 +3297,9 @@ def dispatch_telegram_if_signals(result: dict, allow_duplicate: bool = False) ->
                 today_sent_keys.add(key)
         for key, _ in new_sells:
             today_sent_keys.add(key)
-        sent_log = {today_str: sorted(list(today_sent_keys))}
+        keep_since = (get_kst_now() - timedelta(days=14)).strftime("%Y-%m-%d")
+        sent_log = {k: v for k, v in sent_log.items() if k == "bt" or k >= keep_since}
+        sent_log[today_str] = sorted(list(today_sent_keys))
         save_json_file(SENT_LOG_FILE, sent_log)
         return True, f"신규 포착 {total_new_count}건 텔레그램 발송 완료!"
 
@@ -3886,6 +3933,10 @@ if __name__ == "__main__":
     parser.add_argument("--us", action="store_true")  # 미국주식만 스캔
     parser.add_argument("--report", action="store_true")  # 신호가 없어도 검색 결과 요약 발송
     parser.add_argument("--elliott", action="store_true")  # 엘리엇 1-2-3파 돌파 필터 활성화
+    parser.add_argument("--crypto", action="store_true")          # 업비트 코인만 스캔
+    parser.add_argument("--confirmed", action="store_true")       # 마감 확정 봉 사용 (2D·W-FRI)
+    parser.add_argument("--no-watch", action="store_true")        # 관심 후보 생략
+    parser.add_argument("--bar-close-only", action="store_true")  # 2D/W-FRI 봉 완성일만 실행
     args, _ = parser.parse_known_args()
 
     if args.cli:
@@ -3894,6 +3945,11 @@ if __name__ == "__main__":
             crypto_only_cli = not (now_cli.weekday() < 5 and now_cli.hour >= 9)
         else:
             crypto_only_cli = not is_krx_regular_session(now_cli)
+        crypto_cli = args.crypto or (crypto_only_cli and not args.us)
+        if args.bar_close_only and not is_cycle_bar_close_day(
+                args.cycle, now_cli, us_only=args.us, crypto_only=crypto_cli, confirmed=args.confirmed):
+            print(f"봉 완성일이 아니므로 건너뜀 (주기={args.cycle})")
+            raise SystemExit(0)
         holdings_cli = load_json_file(HOLDINGS_FILE, [])
         res_cli = execute_full_scan(
             holdings_cli,
@@ -3901,17 +3957,19 @@ if __name__ == "__main__":
             top_n_per_account=args.top_n,
             use_bull_filter=True,
             intraday_hard_stop=INTRADAY_HARD_STOP,
-            enforce_confirm_window=True,
+            enforce_confirm_window=not args.confirmed,
             is_manual_scan=False,
-            crypto_only=crypto_only_cli and not args.us,
+            crypto_only=crypto_cli,
             holdings_only=args.holdings,
             us_only=args.us,
             use_elliott_filter=(args.elliott or ENABLE_ELLIOTT_FILTER),
+            confirmed_close=args.confirmed,
+            enable_watch=not args.no_watch,
         )
         sent, info = dispatch_telegram_if_signals(res_cli, allow_duplicate=False)
         if args.report and not sent:
             ok, err = send_telegram_text(
-                f"✅ 검색 완료 ({res_cli['timestamp']} KST)\n새로 알릴 신호 없음 | "
+                f"✅ 검색 완료 [{res_cli['cycle_label']}] ({res_cli['timestamp']} KST)\n새로 알릴 신호 없음 | "
                 f"조회 {res_cli['scanned_count']}종목 ({res_cli['scan_coverage_pct']}%)")
             info = info if ok else err
         print(
