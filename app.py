@@ -251,6 +251,7 @@ CYCLE_PRESETS = {
         "bar_unit": "일",
         "resample_rule": None,
         "leader_filter": True,
+        "leader_ma_high": True,   # 주봉 PSAR 판정 뒤에도 120일선·252일 고가 90% 조건 적용
         "index_ma_bars": 20,
         "stock_ma_bars": 20,
         "high_lookback_bars": 60,
@@ -1790,6 +1791,17 @@ def evaluate_composite_screener(daily_df: pd.DataFrame, market: str, cfg: dict) 
     }
 
 
+def apply_leader_ma_high(res: dict, bars: pd.DataFrame, market: str, cfg: dict) -> None:
+    """국내주식 매수 후보에 120일선 위·252일 고가 90% 이상 조건 적용 (매도에는 영향 없음)"""
+    if not (cfg.get("leader_ma_high") and res.get("is_buy") and market in ("KOSPI", "KOSDAQ")):
+        return
+    df = bars[["Open", "High", "Low", "Close", "Volume"]].dropna()
+    close = df["Close"].iloc[-1]
+    ma_long = df["Close"].rolling(LEADER_MA_BARS).mean().iloc[-1]
+    high_long = df["High"].rolling(LEADER_HIGH_BARS, min_periods=120).max().iloc[-1]
+    res["is_buy"] = bool(close > ma_long and close >= high_long * LEADER_HIGH_RATIO)
+
+
 def _worker_scan_ticker(task: tuple):
     code, name, market, account, fetch_start, end_date, cfg = task[:7]
     marcap = task[7] if len(task) > 7 else 0.0
@@ -1828,6 +1840,7 @@ def _worker_scan_ticker(task: tuple):
                         res["is_buy"] = bool(res.get("rot_ok", False))
                         res["buy_reason"] = res.get("rot_reason", "")
                         res["score"] = int(res.get("rot_score", 0))
+                apply_leader_ma_high(res, bars, market, cfg)
                 now = get_kst_now()
                 win_cycle = "ETF_ROTATION_2TRACK" if cfg.get("etf_rotation_only") else DEFAULT_CYCLE_MODE
                 if (market != "CRYPTO" and is_buy_confirm_window(now, market, win_cycle)
@@ -1848,6 +1861,7 @@ def _worker_scan_ticker(task: tuple):
                                 pre["is_buy"] = bool(pre.get("rot_ok", False))
                                 pre["buy_reason"] = pre.get("rot_reason", "")
                                 pre["score"] = int(pre.get("rot_score", 0))
+                        apply_leader_ma_high(pre, daily, market, cfg)
                         res["preview"] = pre
 
             res["code"] = code
