@@ -122,13 +122,6 @@ BANNED_KEYWORDS = ("레버리지", "인버스", "2X", "곱버스", "선물인버
 # [가짜 상승 필터] 4개 항목 중 통과해야 하는 최소 개수 (0 = 끔)
 FAKE_FILTER_MIN = 3                    # [최종확정] 4개 중 3개 이상 통과 (과열아님은 가점 항목)
 
-# [엘리엇 파동 1-2-3파 돌파 필터] 1차 상승(1파) → 피보나치 눌림(2파) → 1차 저항선 돌파(3파 초입)
-ENABLE_ELLIOTT_FILTER = False          # True: 엘리엇 1-2-3파 돌파 조건 충족 시에만 매수 포착 (UI 토글 가능)
-ELLIOTT_W1_MIN_GAIN = 0.15             # 1파 최소 상승폭 (+15%)
-ELLIOTT_W1_MAX_GAIN = 0.60             # 1파 최대 상승폭 (+60%, 과열 테마 제외)
-ELLIOTT_W2_MIN_RETRACE = 0.30          # 2파 최소 되돌림 (30%, 피보나치 38.2% 허용오차)
-ELLIOTT_W2_MAX_RETRACE = 0.65          # 2파 최대 되돌림 (65%, 피보나치 61.8% 허용오차)
-ELLIOTT_MAX_BREAKOUT_PCT = 0.05        # 1차 저항선(R1) 대비 최대 돌파 허용폭 (+5%, 고점 추격 방지)
 
 # [단기 박스권 돌파 후 익일 안착] 일봉 40봉 박스권 → 어제 거래량 돌파 양봉 → 오늘 안착 지지
 BOX_LOOKBACK_BARS = 40                 # 박스권 기간: 2봉전 기준 이전 40개 봉
@@ -178,7 +171,6 @@ CYCLE_PRESETS = {
         "resample_rule": None,
         "leader_filter": False,
         "box_breakout_only": False,
-        "elliott_only": False,
         "etf_rotation_only": True,
         "index_ma_bars": 20,
         "stock_ma_bars": 20,           # 100이면 신규 상장 ETF 보유분이 감시에서 빠짐 (매수는 130봉 별도 요구)
@@ -218,30 +210,6 @@ CYCLE_PRESETS = {
         "mom_bars": 20,
         "trailing_trigger_pct": 0.15,
         "trailing_low_bars": 5,
-        "hard_stop_pct": HARD_STOP_LOSS_PCT,
-        "psar_af": (0.03, 0.03, 0.25),
-    },
-    "ELLIOTT_123": {
-        "label": "엘리엇 1-2-3파 돌파 (ELLIOTT_123)",
-        "desc": "1차 상승(+15~60%) → 2파 눌림(30~65% 되돌림) → 1차 저항선(R1) 돌파(+5% 이내, 고점추격 방지)",
-        "bar_unit": "일",
-        "resample_rule": None,
-        "leader_filter": True,
-        "elliott_only": True,
-        "index_ma_bars": 20,
-        "stock_ma_bars": 20,
-        "high_lookback_bars": 60,
-        "high_min_ratio": 0.90,
-        "val_scale": 0.25,             # 일간 거래대금 (주식 50억, ETF 12.5억, 코인 50억)
-        "vol_avg_bars": 20,
-        "vol_surge_ratio": 1.50,
-        "min_candle_strength": 0.60,
-        "rsi_period": 14,
-        "rsi_min": 55.0,
-        "rsi_max": 78.0,
-        "mom_bars": 20,
-        "trailing_trigger_pct": 0.15,  # +15% 도달 시 트레일링 가동
-        "trailing_low_bars": 5,        # 직전 5거래일 최저가 이탈 시 익절
         "hard_stop_pct": HARD_STOP_LOSS_PCT,
         "psar_af": (0.03, 0.03, 0.25),
     },
@@ -288,28 +256,6 @@ CYCLE_PRESETS = {
         "mom_bars": 25,
         "trailing_trigger_pct": 0.20,
         "trailing_low_bars": 4,
-        "hard_stop_pct": HARD_STOP_LOSS_PCT,
-        "psar_af": (0.025, 0.025, 0.25),
-    },
-    "W-FRI": {
-        "label": "원본 주봉 (W-FRI)",
-        "desc": "주봉 기준 / 20주선·52주신고가 / +25% 후 2주저가 트레일링",
-        "bar_unit": "주",
-        "resample_rule": "W-FRI",
-        "index_ma_bars": 10,
-        "stock_ma_bars": 20,
-        "high_lookback_bars": 52,
-        "high_min_ratio": 0.85,
-        "val_scale": 1.00,
-        "vol_avg_bars": 10,
-        "vol_surge_ratio": 1.30,
-        "min_candle_strength": 0.60,
-        "rsi_period": 14,
-        "rsi_min": 55.0,
-        "rsi_max": 78.0,
-        "mom_bars": 12,
-        "trailing_trigger_pct": 0.25,
-        "trailing_low_bars": 2,
         "hard_stop_pct": HARD_STOP_LOSS_PCT,
         "psar_af": (0.025, 0.025, 0.25),
     },
@@ -373,17 +319,14 @@ def is_buy_confirm_window(now_kst: datetime, market: str, cycle_mode: str = DEFA
     - CRYPTO: 매일 08:30 ~ 08:58 KST (09:00 일봉 리셋 직전)
     - ETF: 평일 14:50 ~ 15:19 KST (15:20 LP 철수 직전)
     - KOSPI/KOSDAQ: 평일 14:50 ~ 15:25 KST
-    - W-FRI(주봉)일 경우 금요일에만 확정 판정
     """
     hm = now_kst.hour * 100 + now_kst.minute
     if market == "CRYPTO":
-        if cycle_mode == "W-FRI" and now_kst.weekday() != 4:
-            return False
         return CRYPTO_BUY_CONFIRM_START_HM <= hm <= CRYPTO_BUY_CONFIRM_END_HM
 
     if now_kst.weekday() >= 5:
         return False
-    if cycle_mode in ("W-FRI", "ETF_ROTATION_2TRACK") and now_kst.weekday() != 4:
+    if cycle_mode == "ETF_ROTATION_2TRACK" and now_kst.weekday() != 4:
         return False
 
     if market == "ETF":
@@ -421,8 +364,7 @@ def resample_bars(daily_df: pd.DataFrame, rule: str, agg: dict) -> pd.DataFrame:
 
 
 def _bt_buy_prefix(cycle_mode: str) -> str:
-    return {"1D_SWING": "", "ETF_ROTATION_2TRACK": "ROT", "ELLIOTT_123": "ELL",
-            "BOX_BREAKOUT_HOLD": "BOX"}.get(cycle_mode, f"{cycle_mode}_")
+    return {"1D_SWING": "", "ETF_ROTATION_2TRACK": "ROT", "BOX_BREAKOUT_HOLD": "BOX"}.get(cycle_mode, f"{cycle_mode}_")
 
 
 def _bt_buy_key(cycle_mode, pre, acc, code, day_date) -> str:
@@ -430,8 +372,8 @@ def _bt_buy_key(cycle_mode, pre, acc, code, day_date) -> str:
 
 
 def is_cycle_bar_close_day(cycle_mode, now_kst, us_only=False, crypto_only=False, confirmed=False) -> bool:
-    """2D는 2일봉 마감일(주식·ETF는 금요일 포함), W-FRI·투트랙은 금요일 봉 마감일"""
-    if cycle_mode not in ("2D", "W-FRI", "ETF_ROTATION_2TRACK"):
+    """2D는 2일봉 마감일(주식·ETF는 금요일 포함), 투트랙은 금요일 봉 마감일"""
+    if cycle_mode not in ("2D", "ETF_ROTATION_2TRACK"):
         return True
     if us_only:
         day = now_kst.astimezone(ZoneInfo("America/New_York")).date()
@@ -1384,64 +1326,6 @@ def fake_rally_score(daily: pd.DataFrame) -> pd.DataFrame:
     })
 
 
-def check_elliott_123_breakout(daily: pd.DataFrame) -> tuple[bool, str]:
-    """
-    엘리엇 파동 1차 상승(1파) -> 피보나치 눌림(2파) -> 1차 저항선 돌파(3파 초입) 판정
-    """
-    if daily is None or len(daily) < 70:
-        return False, ""
-
-    df = daily.tail(70).copy()
-    close = float(df["Close"].iloc[-1])
-    prev_close = float(df["Close"].iloc[-2])
-
-    # 최근 5~55일 구간에서 1파 고점(R1) 탐색 (당일 및 직전 4일은 돌파/접근 구간으로 제외)
-    lookback = df.iloc[-55:-5]
-    if len(lookback) < 30:
-        return False, ""
-
-    r1_idx = lookback["High"].idxmax()
-    r1_price = float(lookback.loc[r1_idx, "High"])
-    r1_pos = df.index.get_loc(r1_idx)
-
-    # 1파 고점 이전 구간에서 1파 저점(L1) 탐색
-    before_r1 = df.iloc[:r1_pos]
-    if len(before_r1) < 5:
-        return False, ""
-    l1_price = float(before_r1["Low"].min())
-    if l1_price <= 0:
-        return False, ""
-    wave1_gain = (r1_price / l1_price) - 1.0
-
-    # 1) 1파 상승폭 검증: +15% ~ +60% (과열 테마 제외)
-    if not (ELLIOTT_W1_MIN_GAIN <= wave1_gain <= ELLIOTT_W1_MAX_GAIN):
-        return False, ""
-
-    # 2) 2파 눌림목 검증: R1 이후 저점이 1파 상승폭의 30% ~ 65% 되돌림 구간 안에 있어야 함
-    wave2_slice = df.iloc[r1_pos + 1 : -1]
-    if len(wave2_slice) < 5:
-        return False, ""
-    l2_price = float(wave2_slice["Low"].min())
-    retrace_ratio = (r1_price - l2_price) / (r1_price - l1_price)
-
-    if not (ELLIOTT_W2_MIN_RETRACE <= retrace_ratio <= ELLIOTT_W2_MAX_RETRACE):
-        return False, ""
-    if l2_price <= l1_price:  # 1파 저점 이탈 시 파동 무효
-        return False, ""
-
-    # 3) 3파 초입 돌파 검증: 어제는 R1 아래(또는 근접), 오늘은 R1 돌파하되 +5% 이내(추격매수 방지)
-    broke_r1 = (prev_close <= r1_price * 1.01) and (close > r1_price)
-    not_chasing = close <= r1_price * (1.0 + ELLIOTT_MAX_BREAKOUT_PCT)
-    if broke_r1 and not_chasing:
-        reason = (
-            f"엘리엇 1-2-3파 돌파 | 1파({wave1_gain*100:.1f}%) → "
-            f"2파 눌림({retrace_ratio*100:.1f}%) → 1차 저항선({r1_price:,.0f}) 돌파"
-        )
-        return True, reason
-
-    return False, ""
-
-
 def check_box_breakout_hold(daily: pd.DataFrame) -> tuple[bool, str]:
     """
     단기 박스권 돌파 후 익일 안착 (일봉 기준)
@@ -1612,11 +1496,6 @@ def apply_weekly_psar(res: dict, daily: pd.DataFrame, market: str, cfg: dict) ->
     res["is_buy"] = bool(last["buy"] and value >= base * cfg["val_scale"] and res["score"] >= FAKE_FILTER_MIN)
     res["buy_reason"] = (f"주봉 PSAR 상향 전환 (AF {WEEKLY_PSAR_AF[1]}/{WEEKLY_PSAR_AF[2]}) "
                          f"| 가짜상승 점검 {res['score']}/4: {', '.join(checks[checks].index) or '없음'}")
-    e_ok, e_reason = check_elliott_123_breakout(daily)
-    res["elliott_ok"] = e_ok
-    res["elliott_reason"] = e_reason
-    if e_ok:
-        res["buy_reason"] = f"{res['buy_reason']} | {e_reason}"
     if pd.notna(last["week_date"]):
         res["sell_close"] = float(last["w_close"])
         res["sell_psar"] = float(last["w_psar"])
@@ -1779,8 +1658,6 @@ def evaluate_composite_screener(daily_df: pd.DataFrame, market: str, cfg: dict) 
         "rot_ret60": float(rot_meta.get("ret_60", np.nan)),
         "rot_ret120": float(rot_meta.get("ret_120", np.nan)),
         "rot_rs120_pct": np.nan,
-        "elliott_ok": check_elliott_123_breakout(daily_df)[0],
-        "elliott_reason": check_elliott_123_breakout(daily_df)[1],
         "ret_leader": float(ret_leader),
         "is_psar_sell": is_psar_sell,
         "buy_reason": buy_reason,
@@ -2951,7 +2828,6 @@ def execute_full_scan(
     progress_callback=None,
     holdings_only: bool = False,
     us_only: bool = False,
-    use_elliott_filter: bool = ENABLE_ELLIOTT_FILTER,
     confirmed_close: bool = False,
     enable_watch: bool = True,
 ) -> dict:
@@ -3082,12 +2958,6 @@ def execute_full_scan(
             if r["is_buy"]:
                 r["buy_reason"] += (f" | {LEADER_RS_BARS}일 수익률 {r['ret_leader']:+.1%} "
                                     f"(상위 {max(0.1, (1 - pct) * 100):.1f}%)")
-
-    # 엘리엇 파동 1-2-3파 돌파 필터 (매매주기 ELLIOTT_123 선택 시 또는 CLI --elliott 시 적용)
-    if use_elliott_filter or cfg.get("elliott_only", False):
-        for r in buy_map.values():
-            if r["is_buy"] and not r.get("elliott_ok", False):
-                r["is_buy"] = False
 
     # 확정 매수 추천(buy_recs) vs 장중 미확정 예비 후보(prelim_recs) 분리
     buy_recs = {"일반계좌": [], "연금계좌": [], "업비트계좌": [], "미국계좌": []}
@@ -3412,8 +3282,6 @@ def run_streamlit_app():
         active_cfg = CYCLE_PRESETS[selected_cycle]
         if active_cfg.get("box_breakout_only"):
             st.caption(f"📋 **적용 규칙:** {active_cfg['desc']} · 시장 {active_cfg['index_ma_bars']}{active_cfg['bar_unit']}선 · -8% 손절")
-        elif active_cfg.get("elliott_only"):
-            st.caption(f"📋 **적용 규칙:** {active_cfg['desc']} · 시장 20일선 · -8% 손절")
         elif active_cfg.get("etf_rotation_only"):
             st.caption(f"📋 **적용 규칙:** {active_cfg['desc']} · 금요일 14:50~15:19 확정 · 수동 점검: 계좌 MDD(-5/-10/-15%) & 동일 실물 섹터 30% 상한")
         elif WEEKLY_PSAR_MODE and bt_active(active_cfg):
@@ -3478,7 +3346,6 @@ def run_streamlit_app():
                         enforce_confirm_window=enforce_confirm,
                         is_manual_scan=manual_clicked,
                         progress_callback=lambda p: prog_bar.progress(p),
-                        use_elliott_filter=active_cfg.get("elliott_only", False),
                     )
                     scan_res["skip_ai_pass"] = skip_ai_pass
                     scan_res["enable_dart_5step"] = enable_dart_5step
@@ -3946,11 +3813,10 @@ if __name__ == "__main__":
     parser.add_argument("--holdings", action="store_true")  # 보유종목만 빠르게 점검
     parser.add_argument("--us", action="store_true")  # 미국주식만 스캔
     parser.add_argument("--report", action="store_true")  # 신호가 없어도 검색 결과 요약 발송
-    parser.add_argument("--elliott", action="store_true")  # 엘리엇 1-2-3파 돌파 필터 활성화
     parser.add_argument("--crypto", action="store_true")          # 업비트 코인만 스캔
-    parser.add_argument("--confirmed", action="store_true")       # 마감 확정 봉 사용 (2D·W-FRI)
+    parser.add_argument("--confirmed", action="store_true")       # 마감 확정 봉 사용 (2D)
     parser.add_argument("--no-watch", action="store_true")        # 관심 후보 생략
-    parser.add_argument("--bar-close-only", action="store_true")  # 2D/W-FRI 봉 완성일만 실행
+    parser.add_argument("--bar-close-only", action="store_true")  # 2D 봉 완성일만 실행
     args, _ = parser.parse_known_args()
 
     if args.cli:
@@ -3976,7 +3842,6 @@ if __name__ == "__main__":
             crypto_only=crypto_cli,
             holdings_only=args.holdings,
             us_only=args.us,
-            use_elliott_filter=(args.elliott or ENABLE_ELLIOTT_FILTER),
             confirmed_close=args.confirmed,
             enable_watch=not args.no_watch,
         )
